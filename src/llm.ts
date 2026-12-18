@@ -48,7 +48,7 @@ interface ToolCallAccumulator {
   arguments: string;
 }
 
-interface StreamChunk {
+interface CompletionChunk {
   error?: { message?: string };
   choices?: Array<{
     delta?: {
@@ -220,8 +220,8 @@ async function* sseLines(
   const stripCr = (line: string) =>
     line.endsWith("\r") ? line.slice(0, -1) : line;
 
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
+  for await (const bytes of body) {
+    buffer += decoder.decode(bytes, { stream: true });
     let newline: number;
     while ((newline = buffer.indexOf("\n")) !== -1) {
       yield stripCr(buffer.slice(0, newline));
@@ -232,11 +232,11 @@ async function* sseLines(
   if (buffer.length > 0) yield stripCr(buffer);
 }
 
-/** Applies one stream chunk to `state` and returns its text delta, if any. */
+/** Applies one completion chunk to `state` and returns its text delta, if any. */
 function applyChunk(state: StreamState, payload: string): string | null {
-  let chunk: StreamChunk;
+  let chunk: CompletionChunk;
   try {
-    chunk = JSON.parse(payload) as StreamChunk;
+    chunk = JSON.parse(payload) as CompletionChunk;
   } catch {
     throw new Error(`Invalid stream chunk: ${truncate(payload, 200)}`);
   }
