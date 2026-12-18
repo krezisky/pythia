@@ -1,4 +1,4 @@
-# simple-agent
+# pythia
 
 A tiny coding agent loop in TypeScript with four tools: `read`, `write`, `edit`, `bash`.
 It talks to any OpenAI-compatible chat-completions API (OpenRouter by default).
