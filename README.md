@@ -36,15 +36,18 @@ Environment variables:
 | `AGENT_MODEL` (falls back to `PI_MODEL`) | Model id |
 | `AGENT_BASE_URL` (falls back to `OPENROUTER_BASE_URL`) | API base URL |
 
-Progress (steps, tool calls, tool output) is printed to stderr; the final answer goes to stdout.
+Assistant text streams to stdout as it arrives; progress (steps, tool calls, tool output)
+is printed to stderr. Requests set `stream: true` and parse SSE; a plain JSON response from a
+non-streaming proxy is also accepted.
 
 ## Layout
 
 - `src/index.ts` — CLI argument parsing and logging
 - `src/agent.ts` — the agent loop (chat → run tool calls → repeat until a text answer)
-- `src/llm.ts` — OpenAI-compatible chat-completions client with retries
+- `src/llm.ts` — streaming OpenAI-compatible chat-completions client (SSE parsing, tool-call delta assembly, retries)
 - `src/tools.ts` — `read`, `write`, `edit`, `bash` implementations and JSON schemas
 - `test/tools.test.ts` — tool tests (run with `npm test`)
+- `test/llm.test.ts` — streaming client tests against a local HTTP server
 
 File tools are restricted to the working directory. `bash` runs via `bash -lc` with a
 30s default timeout (120s max) and truncated output.

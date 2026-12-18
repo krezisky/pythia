@@ -12,7 +12,8 @@ export interface AgentOptions {
 
 export type AgentEvent =
   | { type: "step"; step: number; maxSteps: number }
-  | { type: "text"; text: string }
+  | { type: "text_delta"; delta: string }
+  | { type: "text_end"; text: string }
   | { type: "tool_start"; id: string; name: string; args: string }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string };
 
@@ -42,12 +43,13 @@ export async function runAgent(prompt: string, opts: AgentOptions): Promise<Agen
       model: opts.model,
       messages,
       tools: toolDefinitions,
+      onTextDelta: (delta) => emit({ type: "text_delta", delta }),
     });
     messages.push(message);
 
     const text = message.content?.trim() ?? "";
     if (text.length > 0) {
-      emit({ type: "text", text });
+      emit({ type: "text_end", text });
     }
 
     const toolCalls = message.tool_calls ?? [];

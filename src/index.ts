@@ -97,33 +97,40 @@ function usage(): string {
 const dim = (text: string) => (process.stderr.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
 const bold = (text: string) => (process.stderr.isTTY ? `\x1b[1m${text}\x1b[0m` : text);
 
-function logEvent(event: AgentEvent): void {
-  switch (event.type) {
-    case "step":
-      console.error(dim(`\n[step ${event.step}/${event.maxSteps}]`));
-      break;
-    case "text":
-      // Only intermediate narration; the final answer is printed to stdout.
-      break;
-    case "tool_start": {
-      const args = event.args.length > 300 ? `${event.args.slice(0, 300)}…` : event.args;
-      console.error(`${bold(`→ ${event.name}`)} ${dim(args)}`);
-      break;
+function createEventLogger(): (event: AgentEvent) => void {
+  let atLineStart = true;
+  return (event) => {
+    switch (event.type) {
+      case "step":
+        console.error(dim(`\n[step ${event.step}/${event.maxSteps}]`));
+        break;
+      case "text_delta":
+        // Assistant text streams straight to stdout as it arrives.
+        process.stdout.write(event.delta);
+        atLineStart = event.delta.endsWith("\n");
+        break;
+      case "text_end":
+        if (!atLineStart) process.stdout.write("\n");
+        atLineStart = true;
+        break;
+      case "tool_start": {
+        const args = event.args.length > 300 ? `${event.args.slice(0, 300)}…` : event.args;
+        console.error(`${bold(`→ ${event.name}`)} ${dim(args)}`);
+        break;
+      }
+      case "tool_end": {
+        const lines = event.output.split("\n");
+        const preview = lines.slice(0, 12).join("\n");
+        const more = lines.length > 12 ? `\n… (${lines.length - 12} more lines)` : "";
+        const status = event.ok ? "ok" : "error";
+        console.error(dim(`← ${event.name} [${status}]`));
+        console.error(
+          dim(preview.length > 800 ? `${preview.slice(0, 800)}…` : preview) + more,
+        );
+        break;
+      }
     }
-    case "tool_end": {
-      const lines = event.output.split("\n");
-      const preview = lines.slice(0, 12).join("\n");
-      const more = lines.length > 12 ? `\n… (${lines.length - 12} more lines)` : "";
-      const status = event.ok ? "ok" : "error";
-      console.error(dim(`← ${event.name} [${status}]`));
-      console.error(
-        dim(
-          preview.length > 800 ? `${preview.slice(0, 800)}…` : preview,
-        ) + more,
-      );
-      break;
-    }
-  }
+  };
 }
 
 async function main(): Promise<void> {
@@ -149,12 +156,10 @@ async function main(): Promise<void> {
     baseUrl: options.baseUrl,
     apiKey,
     maxSteps: options.maxSteps,
-    onEvent: logEvent,
+    onEvent: createEventLogger(),
   });
 
-  if (result.text) {
-    console.log(result.text);
-  } else {
+  if (!result.text) {
     console.error("(agent finished without a final text answer)");
   }
 }
