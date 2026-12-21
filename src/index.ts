@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { runAgent, type AgentEvent } from "./agent";
+import readline from "node:readline";
+import { Session, type AgentEvent } from "./agent";
 
 const DEFAULT_MODEL = "openai/gpt-4o-mini";
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
@@ -79,8 +80,11 @@ function parseArgs(argv: string[]): CliOptions {
 function usage(): string {
   return [
     "Usage: npm start -- [options] <prompt>",
+    "       npm start -- [options]              (interactive chat when stdin is a TTY)",
     "",
     "The prompt can also be piped via stdin.",
+    "",
+    "In interactive mode each line is a new turn in the same conversation; /exit (or Ctrl-D) quits.",
     "",
     "Options:",
     "  -C, --cwd <dir>        Working directory for tools (default: current directory)",
@@ -133,13 +137,69 @@ function createEventLogger(): (event: AgentEvent) => void {
   };
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function createSession(options: CliOptions, apiKey: string): Session {
+  return new Session({
+    cwd: options.cwd,
+    model: options.model,
+    baseUrl: options.baseUrl,
+    apiKey,
+    maxSteps: options.maxSteps,
+  });
+}
+
+async function runOnce(options: CliOptions, apiKey: string): Promise<void> {
+  const session = createSession(options, apiKey);
+  const result = await session.send(options.prompt, { onEvent: createEventLogger() });
+  if (!result.text) {
+    console.error("(agent finished without a final text answer)");
+  }
+}
+
+async function runChat(options: CliOptions, apiKey: string): Promise<void> {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stderr,
+    terminal: true,
+  });
+  rl.setPrompt(dim("› "));
+  rl.on("SIGINT", () => rl.close());
+
+  const session = createSession(options, apiKey);
+
+  console.error(dim("Chat mode — /exit or Ctrl-D to quit.\n"));
+  rl.prompt();
+
+  for await (const line of rl) {
+    const prompt = line.trim();
+    if (prompt === "/exit" || prompt === "/quit") break;
+
+    if (prompt.length > 0) {
+      try {
+        const result = await session.send(prompt, { onEvent: createEventLogger() });
+        if (!result.text) console.error(dim("(no final text answer)"));
+      } catch (error) {
+        // A failed turn (API error, max-steps cutoff) is reported and dropped:
+        // the session rolled it back, so the next turn starts from the last good state.
+        console.error(`\nError: ${errorMessage(error)}`);
+      }
+    }
+
+    rl.prompt();
+  }
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
     console.log(usage());
     return;
   }
-  if (!options.prompt) {
+  const interactive = !options.prompt && process.stdin.isTTY;
+  if (!options.prompt && !interactive) {
     console.error(usage());
     process.exitCode = 1;
     return;
@@ -150,21 +210,14 @@ async function main(): Promise<void> {
     throw new Error("No API key found. Set AGENT_API_KEY or OPENROUTER_API_KEY.");
   }
 
-  const result = await runAgent(options.prompt, {
-    cwd: options.cwd,
-    model: options.model,
-    baseUrl: options.baseUrl,
-    apiKey,
-    maxSteps: options.maxSteps,
-    onEvent: createEventLogger(),
-  });
-
-  if (!result.text) {
-    console.error("(agent finished without a final text answer)");
+  if (interactive) {
+    await runChat(options, apiKey);
+    return;
   }
+  await runOnce(options, apiKey);
 }
 
 main().catch((error: unknown) => {
-  console.error(`\nError: ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`\nError: ${errorMessage(error)}`);
   process.exitCode = 1;
 });

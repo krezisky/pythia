@@ -1,13 +1,12 @@
 import { chat, type ChatMessage } from "./llm";
 import { executeTool, toolDefinitions } from "./tools";
 
-export interface AgentOptions {
+export interface SessionOptions {
   cwd: string;
   model: string;
   baseUrl: string;
   apiKey: string;
   maxSteps?: number;
-  onEvent?: (event: AgentEvent) => void;
 }
 
 export type AgentEvent =
@@ -17,78 +16,103 @@ export type AgentEvent =
   | { type: "tool_start"; id: string; name: string; args: string }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string };
 
-export interface AgentResult {
+export interface SendOptions {
+  onEvent?: (event: AgentEvent) => void;
+}
+
+export interface TurnResult {
   text: string;
   steps: number;
-  messages: ChatMessage[];
 }
 
 const DEFAULT_MAX_STEPS = 20;
 
-export async function runAgent(prompt: string, opts: AgentOptions): Promise<AgentResult> {
-  const maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
-  const emit = opts.onEvent ?? (() => {});
+/**
+ * One conversation with the model. Owns the transcript (system prompt first,
+ * then completed turns) and runs a turn at a time: chat, execute tool calls,
+ * repeat until the model answers with text.
+ *
+ * A turn that fails is rolled back, so the transcript only ever contains
+ * completed turns and `send()` can simply be called again.
+ */
+export class Session {
+  readonly #options: SessionOptions;
+  readonly #maxSteps: number;
+  #messages: ChatMessage[];
 
-  const messages: ChatMessage[] = [
-    { role: "system", content: systemPrompt(opts.cwd) },
-    { role: "user", content: prompt },
-  ];
-
-  for (let step = 1; step <= maxSteps; step++) {
-    emit({ type: "step", step, maxSteps });
-
-    const { message, finishReason } = await chat({
-      baseUrl: opts.baseUrl,
-      apiKey: opts.apiKey,
-      model: opts.model,
-      messages,
-      tools: toolDefinitions,
-      onTextDelta: (delta) => emit({ type: "text_delta", delta }),
-    });
-    messages.push(message);
-
-    const text = message.content?.trim() ?? "";
-    if (text.length > 0) {
-      emit({ type: "text_end", text });
-    }
-
-    const toolCalls = message.tool_calls ?? [];
-    if (toolCalls.length === 0) {
-      if (text.length === 0 && finishReason === "length") {
-        throw new Error("The model hit its output limit before producing an answer.");
-      }
-      return { text, steps: step, messages };
-    }
-
-    for (const call of toolCalls) {
-      emit({
-        type: "tool_start",
-        id: call.id,
-        name: call.function.name,
-        args: call.function.arguments,
-      });
-
-      const outcome = await executeTool(call.function.name, call.function.arguments, {
-        cwd: opts.cwd,
-      });
-
-      emit({
-        type: "tool_end",
-        id: call.id,
-        name: call.function.name,
-        ok: !outcome.isError,
-        output: outcome.content,
-      });
-
-      messages.push({
-        role: "tool",
-        tool_call_id: call.id,
-        content: outcome.content,
-      });
-    }
+  constructor(options: SessionOptions) {
+    this.#options = options;
+    this.#maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+    this.#messages = [{ role: "system", content: systemPrompt(options.cwd) }];
   }
 
-  throw new Error(`Reached the maximum of ${maxSteps} steps without a final answer.`);
+  /** Snapshot of the transcript so far: system prompt followed by completed turns. */
+  get messages(): readonly ChatMessage[] {
+    return this.#messages;
+  }
+
+  async send(prompt: string, { onEvent }: SendOptions = {}): Promise<TurnResult> {
+    const emit = onEvent ?? (() => {});
+    // Built on a copy so a failing turn discards its partial transcript.
+    const messages: ChatMessage[] = [...this.#messages, { role: "user", content: prompt }];
+
+    for (let step = 1; step <= this.#maxSteps; step++) {
+      emit({ type: "step", step, maxSteps: this.#maxSteps });
+
+      const { message, finishReason } = await chat({
+        baseUrl: this.#options.baseUrl,
+        apiKey: this.#options.apiKey,
+        model: this.#options.model,
+        messages,
+        tools: toolDefinitions,
+        onTextDelta: (delta) => emit({ type: "text_delta", delta }),
+      });
+      messages.push(message);
+
+      const text = message.content?.trim() ?? "";
+      if (text.length > 0) {
+        emit({ type: "text_end", text });
+      }
+
+      const toolCalls = message.tool_calls ?? [];
+      if (toolCalls.length === 0) {
+        if (text.length === 0 && finishReason === "length") {
+          throw new Error("The model hit its output limit before producing an answer.");
+        }
+        this.#messages = messages;
+        return { text, steps: step };
+      }
+
+      for (const call of toolCalls) {
+        emit({
+          type: "tool_start",
+          id: call.id,
+          name: call.function.name,
+          args: call.function.arguments,
+        });
+
+        const outcome = await executeTool(call.function.name, call.function.arguments, {
+          cwd: this.#options.cwd,
+        });
+
+        emit({
+          type: "tool_end",
+          id: call.id,
+          name: call.function.name,
+          ok: !outcome.isError,
+          output: outcome.content,
+        });
+
+        messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: outcome.content,
+        });
+      }
+    }
+
+    throw new Error(`Reached the maximum of ${this.#maxSteps} steps without a final answer.`);
+  }
 }
 
 function systemPrompt(cwd: string): string {

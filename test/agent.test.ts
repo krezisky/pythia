@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { Session } from "../src/agent";
+import type { ChatMessage } from "../src/llm";
+
+let cwd: string;
+
+before(async () => {
+  cwd = await mkdtemp(path.join(os.tmpdir(), "pythia-agent-test-"));
+});
+
+const cleanups: Array<() => Promise<void>> = [];
+after(async () => {
+  await rm(cwd, { recursive: true, force: true });
+  await Promise.all(cleanups.map((cleanup) => cleanup()));
+});
+
+interface ScriptedServer {
+  baseUrl: string;
+  requests: Array<ChatMessage[]>;
+}
+
+type Reply = { status?: number; body: unknown };
+
+/** Serves the scripted replies in order, one per request. */
+async function startServer(replies: Reply[]): Promise<ScriptedServer> {
+  const requests: Array<ChatMessage[]> = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => (raw += chunk));
+    req.on("end", () => {
+      const body = JSON.parse(raw) as { messages: ChatMessage[] };
+      requests.push(body.messages);
+      const reply = replies[requests.length - 1] ?? { body: textReply("(unscripted)") };
+      res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply.body));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  );
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, requests };
+}
+
+const textReply = (content: string) => ({
+  choices: [{ finish_reason: "stop", message: { content } }],
+});
+
+const toolCallReply = (name: string, args: Record<string, unknown>) => ({
+  choices: [
+    {
+      finish_reason: "tool_calls",
+      message: {
+        content: null,
+        tool_calls: [
+          { id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } },
+        ],
+      },
+    },
+  ],
+});
+
+const session = (server: ScriptedServer, maxSteps?: number) =>
+  new Session({ cwd, model: "test-model", baseUrl: server.baseUrl, apiKey: "test-key", maxSteps });
+
+const roles = (messages: readonly ChatMessage[]) => messages.map((m) => m.role);
+
+describe("Session transcripts", () => {
+  it("starts with a single system prompt and appends each turn to it", async () => {
+    const server = await startServer([{ body: textReply("first answer") }, { body: textReply("second answer") }]);
+    const s = session(server);
+
+    const first = await s.send("first question");
+    assert.equal(first.text, "first answer");
+    assert.deepEqual(roles(s.messages), ["system", "user", "assistant"]);
+
+    const second = await s.send("second question");
+    assert.equal(second.text, "second answer");
+    assert.deepEqual(roles(s.messages), ["system", "user", "assistant", "user", "assistant"]);
+
+    // Each request carries the whole transcript, with one system prompt at index 0.
+    assert.deepEqual(roles(server.requests[1] ?? []), ["system", "user", "assistant", "user"]);
+    assert.deepEqual(server.requests[1]?.[1], { role: "user", content: "first question" });
+    assert.deepEqual(server.requests[1]?.[2], { role: "assistant", content: "first answer" });
+    assert.deepEqual(server.requests[1]?.[3], { role: "user", content: "second question" });
+    assert.equal(
+      (server.requests[1] ?? []).filter((m) => m.role === "system").length,
+      1,
+      "system prompt must appear exactly once",
+    );
+  });
+
+  it("keeps tool calls and their results in the transcript", async () => {
+    const server = await startServer([
+      { body: toolCallReply("write", { path: "a.txt", content: "hi" }) },
+      { body: textReply("wrote it") },
+      { body: textReply("ok") },
+    ]);
+    const s = session(server);
+
+    await s.send("write a.txt");
+    assert.deepEqual(roles(s.messages), ["system", "user", "assistant", "tool", "assistant"]);
+
+    await s.send("thanks");
+    assert.deepEqual(roles(server.requests[2] ?? []), [
+      "system",
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+      "user",
+    ]);
+  });
+
+  it("keeps separate sessions independent", async () => {
+    const server = await startServer([{ body: textReply("answer one") }, { body: textReply("answer two") }]);
+    const a = session(server);
+    const b = session(server);
+
+    await a.send("question for a");
+    await b.send("question for b");
+
+    assert.deepEqual(roles(a.messages), ["system", "user", "assistant"]);
+    assert.deepEqual(roles(b.messages), ["system", "user", "assistant"]);
+    assert.ok(!JSON.stringify(b.messages).includes("question for a"));
+    assert.equal(roles(server.requests[1] ?? []).join(","), "system,user");
+  });
+});
+
+describe("Session failure boundaries", () => {
+  it("rolls back a turn that fails with an API error", async () => {
+    const server = await startServer([
+      { body: textReply("good answer") },
+      { status: 400, body: { error: { message: "bad request" } } },
+      { body: textReply("recovered") },
+    ]);
+    const s = session(server);
+
+    await s.send("first");
+    const before = structuredClone(s.messages);
+
+    await assert.rejects(s.send("boom"), /bad request/);
+    assert.deepEqual(s.messages, before, "a failed turn must not touch the transcript");
+
+    await s.send("try again");
+    const retry = server.requests[2] ?? [];
+    assert.deepEqual(
+      retry.map((m) => m.content ?? null),
+      [retry[0]?.content, "first", "good answer", "try again"],
+      "the failed prompt must not leak into the next request",
+    );
+  });
+
+  it("rolls back a turn that hits the model's output limit", async () => {
+    const server = await startServer([
+      { body: { choices: [{ finish_reason: "length", message: { content: null } }] } },
+    ]);
+    const s = session(server);
+
+    await assert.rejects(s.send("write an essay"), /output limit/);
+    assert.deepEqual(roles(s.messages), ["system"]);
+  });
+
+  it("resets the max-steps budget on every turn", async () => {
+    const server = await startServer([
+      { body: toolCallReply("write", { path: "b.txt", content: "x" }) },
+      { body: textReply("done") },
+      { body: textReply("no tools this time") },
+    ]);
+    const s = session(server, 2);
+
+    const first = await s.send("write b.txt");
+    assert.equal(first.steps, 2);
+
+    const second = await s.send("just answer");
+    assert.equal(second.steps, 1);
+    assert.equal(second.text, "no tools this time");
+  });
+
+  it("rolls back a turn that exhausts max steps, and the session stays usable", async () => {
+    const server = await startServer([
+      { body: toolCallReply("write", { path: "c.txt", content: "x" }) },
+      { body: toolCallReply("write", { path: "d.txt", content: "y" }) },
+      { body: textReply("recovered") },
+    ]);
+    const s = session(server, 2);
+
+    await assert.rejects(s.send("loop forever"), /maximum of 2 steps/);
+    assert.deepEqual(roles(s.messages), ["system"]);
+
+    const next = await s.send("hello");
+    assert.equal(next.text, "recovered");
+  });
+
+  it("emits events per turn through the callback passed to send()", async () => {
+    const server = await startServer([{ body: textReply("hi there") }, { body: textReply("again") }]);
+    const s = session(server);
+
+    const first: string[] = [];
+    await s.send("hello", { onEvent: (event) => first.push(event.type) });
+    assert.ok(first.includes("step"));
+    assert.ok(first.includes("text_end"));
+
+    const second: string[] = [];
+    await s.send("hello again", { onEvent: (event) => second.push(event.type) });
+    assert.ok(first.includes("step"), "previous turn's collector must not be reused");
+    assert.equal(first.filter((type) => type === "step").length, 1);
+    assert.equal(second.filter((type) => type === "step").length, 1);
+  });
+});
