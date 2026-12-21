@@ -124,6 +124,46 @@ describe("Session transcripts", () => {
     ]);
   });
 
+  it("restores turns with Session.from and rebuilds the system prompt", async () => {
+    const server = await startServer([{ body: textReply("next answer") }]);
+    const turns: ChatMessage[] = [
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+    ];
+    const s = Session.from(turns, {
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+    });
+
+    assert.deepEqual(roles(s.messages), ["system", "user", "assistant"]);
+    assert.ok((s.messages[0]?.content ?? "").includes(cwd));
+
+    const result = await s.send("next question");
+    assert.equal(result.text, "next answer");
+    assert.deepEqual(roles(server.requests[0] ?? []), ["system", "user", "assistant", "user"]);
+    assert.equal(
+      (server.requests[0] ?? []).filter((m) => m.role === "system").length,
+      1,
+      "restored session must contain exactly one system prompt",
+    );
+  });
+
+  it("rejects system messages passed to Session.from", () => {
+    const server = { baseUrl: "http://127.0.0.1:1/v1", requests: [] };
+    assert.throws(
+      () =>
+        Session.from([{ role: "system", content: "prompt" }], {
+          cwd,
+          model: "test-model",
+          baseUrl: server.baseUrl,
+          apiKey: "test-key",
+        }),
+      /system message/,
+    );
+  });
+
   it("keeps separate sessions independent", async () => {
     const server = await startServer([{ body: textReply("answer one") }, { body: textReply("answer two") }]);
     const a = session(server);

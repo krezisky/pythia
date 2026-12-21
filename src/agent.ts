@@ -46,9 +46,28 @@ export class Session {
     this.#messages = [{ role: "system", content: systemPrompt(options.cwd) }];
   }
 
+  /**
+   * Restores a session from prior turns (without a system prompt). The system
+   * prompt is rebuilt from `options.cwd` so restored sessions always use the
+   * current tool descriptions and working directory.
+   */
+  static from(turns: readonly ChatMessage[], options: SessionOptions): Session {
+    if (turns.some((message) => message.role === "system")) {
+      throw new Error("Session.from() turns must not include a system message");
+    }
+    const session = new Session(options);
+    session.#messages = [session.#messages[0]!, ...turns];
+    return session;
+  }
+
   /** Snapshot of the transcript so far: system prompt followed by completed turns. */
   get messages(): readonly ChatMessage[] {
     return this.#messages;
+  }
+
+  /** Completed turns only, i.e. the transcript without its leading system prompt. */
+  get turns(): readonly ChatMessage[] {
+    return this.#messages.slice(1);
   }
 
   async send(prompt: string, { onEvent }: SendOptions = {}): Promise<TurnResult> {

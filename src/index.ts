@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { Session, type AgentEvent } from "./agent";
+import { SessionFile } from "./session-file";
 
 const DEFAULT_MODEL = "openai/gpt-4o-mini";
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
@@ -10,6 +11,8 @@ const DEFAULT_MAX_STEPS = 20;
 interface CliOptions {
   prompt: string;
   cwd: string;
+  cwdExplicit: boolean;
+  sessionFile: string | null;
   model: string;
   baseUrl: string;
   maxSteps: number;
@@ -20,6 +23,8 @@ function parseArgs(argv: string[]): CliOptions {
   const options: CliOptions = {
     prompt: "",
     cwd: process.cwd(),
+    cwdExplicit: false,
+    sessionFile: null,
     model: process.env.AGENT_MODEL || process.env.PI_MODEL || DEFAULT_MODEL,
     baseUrl: process.env.AGENT_BASE_URL || process.env.OPENROUTER_BASE_URL || DEFAULT_BASE_URL,
     maxSteps: DEFAULT_MAX_STEPS,
@@ -42,6 +47,10 @@ function parseArgs(argv: string[]): CliOptions {
       case "-C":
       case "--cwd":
         options.cwd = path.resolve(next());
+        options.cwdExplicit = true;
+        break;
+      case "--session":
+        options.sessionFile = path.resolve(next());
         break;
       case "-m":
       case "--model":
@@ -88,6 +97,7 @@ function usage(): string {
     "",
     "Options:",
     "  -C, --cwd <dir>        Working directory for tools (default: current directory)",
+    "      --session <file>   Persist/restore the transcript as a JSONL session file",
     "  -m, --model <id>       Model id (env: AGENT_MODEL, PI_MODEL)",
     "      --base-url <url>   OpenAI-compatible API base URL (env: AGENT_BASE_URL, OPENROUTER_BASE_URL)",
     "      --max-steps <n>    Maximum agent loop iterations (default: 20)",
@@ -141,19 +151,35 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function createSession(options: CliOptions, apiKey: string): Session {
-  return new Session({
-    cwd: options.cwd,
+interface OpenedSession {
+  session: Session;
+  log: SessionFile | null;
+}
+
+async function openSession(options: CliOptions, apiKey: string): Promise<OpenedSession> {
+  const buildOptions = (cwd: string) => ({
+    cwd,
     model: options.model,
     baseUrl: options.baseUrl,
     apiKey,
     maxSteps: options.maxSteps,
   });
+
+  if (!options.sessionFile) {
+    return { session: new Session(buildOptions(options.cwd)), log: null };
+  }
+
+  const { file, cwd, turns } = await SessionFile.open(options.sessionFile, {
+    cwd: options.cwd,
+    cwdExplicit: options.cwdExplicit,
+  });
+  return { session: Session.from(turns, buildOptions(cwd)), log: file };
 }
 
 async function runOnce(options: CliOptions, apiKey: string): Promise<void> {
-  const session = createSession(options, apiKey);
+  const { session, log } = await openSession(options, apiKey);
   const result = await session.send(options.prompt, { onEvent: createEventLogger() });
+  await log?.save(session.turns);
   if (!result.text) {
     console.error("(agent finished without a final text answer)");
   }
@@ -168,7 +194,7 @@ async function runChat(options: CliOptions, apiKey: string): Promise<void> {
   rl.setPrompt(dim("› "));
   rl.on("SIGINT", () => rl.close());
 
-  const session = createSession(options, apiKey);
+  const { session, log } = await openSession(options, apiKey);
 
   console.error(dim("Chat mode — /exit or Ctrl-D to quit.\n"));
   rl.prompt();
@@ -180,6 +206,7 @@ async function runChat(options: CliOptions, apiKey: string): Promise<void> {
     if (prompt.length > 0) {
       try {
         const result = await session.send(prompt, { onEvent: createEventLogger() });
+        await log?.save(session.turns);
         if (!result.text) console.error(dim("(no final text answer)"));
       } catch (error) {
         // A failed turn (API error, max-steps cutoff) is reported and dropped:
