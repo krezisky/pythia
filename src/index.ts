@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
-import { Session, type AgentEvent } from "./agent";
+import { Session, type ConfirmRequest } from "./agent";
 import type { ClassifierOptions } from "./classifier";
 import { SessionFile } from "./session-file";
+import { createTerminal, type Terminal } from "./terminal";
 
 const DEFAULT_MODEL = "openai/gpt-4o-mini";
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
@@ -118,50 +118,6 @@ function usage(): string {
   ].join("\n");
 }
 
-const dim = (text: string) => (process.stderr.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
-const bold = (text: string) => (process.stderr.isTTY ? `\x1b[1m${text}\x1b[0m` : text);
-
-function createEventLogger(): (event: AgentEvent) => void {
-  let atLineStart = true;
-  return (event) => {
-    switch (event.type) {
-      case "step":
-        console.error(dim(`\n[step ${event.step}/${event.maxSteps}]`));
-        break;
-      case "text_delta":
-        // Assistant text streams straight to stdout as it arrives.
-        process.stdout.write(event.delta);
-        atLineStart = event.delta.endsWith("\n");
-        break;
-      case "text_end":
-        if (!atLineStart) process.stdout.write("\n");
-        atLineStart = true;
-        break;
-      case "tool_start": {
-        const args = event.args.length > 300 ? `${event.args.slice(0, 300)}…` : event.args;
-        console.error(`${bold(`→ ${event.name}`)} ${dim(args)}`);
-        break;
-      }
-      case "tool_end": {
-        const lines = event.output.split("\n");
-        const preview = lines.slice(0, 12).join("\n");
-        const more = lines.length > 12 ? `\n… (${lines.length - 12} more lines)` : "";
-        const status = event.ok ? "ok" : "error";
-        console.error(dim(`← ${event.name} [${status}]`));
-        console.error(
-          dim(preview.length > 800 ? `${preview.slice(0, 800)}…` : preview) + more,
-        );
-        break;
-      }
-      case "classifier": {
-        const verdict = event.allow ? "allow" : "block";
-        console.error(dim(`⚖ ${event.purpose} [${verdict}] ${event.reason} (${event.ms}ms)`));
-        break;
-      }
-    }
-  };
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -199,52 +155,56 @@ async function openSession(
 async function runOnce(
   options: CliOptions,
   apiKey: string,
+  terminal: Terminal,
   classifier?: ClassifierOptions,
 ): Promise<void> {
   const { session, log } = await openSession(options, apiKey, classifier);
-  const result = await session.send(options.prompt, { onEvent: createEventLogger() });
+  const result = await session.send(options.prompt, {
+    onEvent: (event) => terminal.logEvent(event),
+  });
   await log?.save(session.turns);
   if (!result.text) {
-    console.error("(agent finished without a final text answer)");
+    terminal.notice("(agent finished without a final text answer)");
   }
 }
 
 async function runChat(
   options: CliOptions,
   apiKey: string,
+  terminal: Terminal,
   classifier?: ClassifierOptions,
 ): Promise<void> {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stderr,
-    terminal: true,
-  });
-  rl.setPrompt(dim("› "));
-  rl.on("SIGINT", () => rl.close());
+  const confirm = (request: ConfirmRequest): Promise<boolean> =>
+    terminal.confirm(`Run this command? ${request.command}  [y/N] `);
 
   const { session, log } = await openSession(options, apiKey, classifier);
 
-  console.error(dim("Chat mode — /exit or Ctrl-D to quit.\n"));
-  rl.prompt();
+  terminal.notice("Chat mode — /exit or Ctrl-D to quit.\n");
 
-  for await (const line of rl) {
-    const prompt = line.trim();
-    if (prompt === "/exit" || prompt === "/quit") break;
+  while (true) {
+    const line = await terminal.ask(terminal.dim("› "));
+    if (line === null) break;
 
-    if (prompt.length > 0) {
+    const input = line.trim();
+    if (input === "/exit" || input === "/quit") break;
+
+    if (input.length > 0) {
       try {
-        const result = await session.send(prompt, { onEvent: createEventLogger() });
+        const result = await session.send(input, {
+          onEvent: (event) => terminal.logEvent(event),
+          confirm,
+        });
         await log?.save(session.turns);
-        if (!result.text) console.error(dim("(no final text answer)"));
+        if (!result.text) terminal.notice("(no final text answer)");
       } catch (error) {
         // A failed turn (API error, max-steps cutoff) is reported and dropped:
         // the session rolled it back, so the next turn starts from the last good state.
-        console.error(`\nError: ${errorMessage(error)}`);
+        terminal.error(errorMessage(error));
       }
     }
-
-    rl.prompt();
   }
+
+  terminal.close();
 }
 
 async function main(): Promise<void> {
@@ -273,11 +233,12 @@ async function main(): Promise<void> {
       }
     : undefined;
 
+  const terminal = createTerminal();
   if (interactive) {
-    await runChat(options, apiKey, classifier);
+    await runChat(options, apiKey, terminal, classifier);
     return;
   }
-  await runOnce(options, apiKey, classifier);
+  await runOnce(options, apiKey, terminal, classifier);
 }
 
 main().catch((error: unknown) => {

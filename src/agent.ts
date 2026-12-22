@@ -1,5 +1,5 @@
 import type { ClassifierOptions } from "./classifier";
-import { guardCommand } from "./guard";
+import { guardCommand, type GuardDecision, type GuardVerdict } from "./guard";
 import { chat, type ChatMessage } from "./llm";
 import { executeTool, toolDefinitions } from "./tools";
 
@@ -19,10 +19,19 @@ export type AgentEvent =
   | { type: "text_end"; text: string }
   | { type: "tool_start"; id: string; name: string; args: string }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string }
-  | { type: "classifier"; purpose: string; model: string; allow: boolean; reason: string; ms: number };
+  | { type: "classifier"; purpose: string; model: string; verdict: GuardVerdict; reason: string; ms: number };
+
+export interface ConfirmRequest {
+  /** The exact command that would run. */
+  command: string;
+  /** The guard's verdict (`confirm`) with the classifier's reason and probabilities. */
+  decision: GuardDecision;
+}
 
 export interface SendOptions {
   onEvent?: (event: AgentEvent) => void;
+  /** Asked when the guard wants the user to approve a bash command; absent means refuse. */
+  confirm?: (request: ConfirmRequest) => Promise<boolean>;
 }
 
 export interface TurnResult {
@@ -75,7 +84,7 @@ export class Session {
     return this.#messages.slice(1);
   }
 
-  async send(prompt: string, { onEvent }: SendOptions = {}): Promise<TurnResult> {
+  async send(prompt: string, { onEvent, confirm }: SendOptions = {}): Promise<TurnResult> {
     const emit = onEvent ?? (() => {});
     // Built on a copy so a failing turn discards its partial transcript.
     const messages: ChatMessage[] = [...this.#messages, { role: "user", content: prompt }];
@@ -115,7 +124,7 @@ export class Session {
           args: call.function.arguments,
         });
 
-        // A blocked bash call is fed back as a tool error so the model can recover.
+        // A refused bash call is fed back as a tool error so the model can recover.
         if (call.function.name === "bash" && this.#options.classifier) {
           const command = extractBashCommand(call.function.arguments);
           if (command !== undefined) {
@@ -125,14 +134,23 @@ export class Session {
               type: "classifier",
               purpose: "bash-risk",
               model: this.#options.classifier.model,
-              allow: decision.allow,
+              verdict: decision.verdict,
               reason: decision.reason,
               ms: Date.now() - startedAt,
             });
-            if (!decision.allow) {
-              const output = `Error: bash command blocked (${decision.reason}). The command was not run.`;
-              emit({ type: "tool_end", id: call.id, name: "bash", ok: false, output });
-              messages.push({ role: "tool", tool_call_id: call.id, content: output });
+
+            let refusal: string | undefined;
+            if (decision.verdict === "confirm" && confirm) {
+              if (!(await askForConfirmation(confirm, { command, decision }))) {
+                refusal = `Error: user declined to run this command (${decision.reason}). The command was not run; do not retry it unchanged.`;
+              }
+            } else if (decision.verdict !== "allow") {
+              refusal = `Error: bash command blocked (${decision.reason}). The command was not run.`;
+            }
+
+            if (refusal !== undefined) {
+              emit({ type: "tool_end", id: call.id, name: "bash", ok: false, output: refusal });
+              messages.push({ role: "tool", tool_call_id: call.id, content: refusal });
               continue;
             }
           }
@@ -159,6 +177,18 @@ export class Session {
     }
 
     throw new Error(`Reached the maximum of ${this.#maxSteps} steps without a final answer.`);
+  }
+}
+
+/** Runs the confirm callback; an error counts as declined. */
+async function askForConfirmation(
+  confirm: (request: ConfirmRequest) => Promise<boolean>,
+  request: ConfirmRequest,
+): Promise<boolean> {
+  try {
+    return (await confirm(request)) === true;
+  } catch {
+    return false;
   }
 }
 

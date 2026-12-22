@@ -17,10 +17,15 @@ const COMMAND_RISK_QUESTION: ClassifierQuestion = {
   },
 };
 
+export type GuardVerdict = "allow" | "confirm" | "block";
+
 export interface GuardDecision {
-  allow: boolean;
-  /** One-line explanation for logs and for the tool error returned on a block. */
+  /** `allow`: run unattended; `confirm`: ask the user; `block`: refuse. */
+  verdict: GuardVerdict;
+  /** One-line explanation for logs, the confirmation prompt, and tool errors. */
   reason: string;
+  /** Risk probabilities from the classifier, when it answered. */
+  probabilities?: Record<string, number>;
 }
 
 /** Asks the classifier how risky `command` is. Throws if the classifier fails. */
@@ -40,12 +45,10 @@ async function checkCommand(
   }
 
   const pSafe = risk.probabilities.safe ?? 0;
-  if (pSafe >= ALLOW_SAFE) {
-    return { allow: true, reason: `P(safe)=${pSafe.toFixed(2)}` };
-  }
   return {
-    allow: false,
+    verdict: pSafe >= ALLOW_SAFE ? "allow" : "confirm",
     reason: `P(safe)=${pSafe.toFixed(2)}, top=${risk.choice}`,
+    probabilities: risk.probabilities,
   };
 }
 
@@ -61,6 +64,6 @@ export async function guardCommand(
     return await checkCommand(command, classifier);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { allow: false, reason: `risk check unavailable (${message})` };
+    return { verdict: "block", reason: `risk check unavailable (${message})` };
   }
 }

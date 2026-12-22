@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { Session, type AgentEvent } from "../src/agent";
+import { Session, type AgentEvent, type ConfirmRequest } from "../src/agent";
 import type { ChatMessage } from "../src/llm";
 
 let cwd: string;
@@ -356,21 +356,29 @@ describe("Session bash guard", () => {
       () => riskReply(0.99),
     );
     const events: AgentEvent[] = [];
+    let confirmCalls = 0;
     const s = guardedSession(server);
 
-    const result = await s.send("run echo guarded", { onEvent: (event) => events.push(event) });
+    const result = await s.send("run echo guarded", {
+      onEvent: (event) => events.push(event),
+      confirm: async () => {
+        confirmCalls++;
+        return true;
+      },
+    });
 
     assert.equal(result.text, "ran it");
+    assert.equal(confirmCalls, 0, "an allowed command must not ask for confirmation");
     assert.deepEqual(server.classifierRequests[0]?.state, { command: "echo guarded" });
     assert.equal(server.classifierRequests[0]?.model, "typesafe/jev-1.14");
     const toolMessage = s.turns.find((m) => m.role === "tool");
     assert.match(toolMessage?.content ?? "", /guarded/);
     const event = classifierEventOf(events);
-    assert.equal(event.allow, true);
+    assert.equal(event.verdict, "allow");
     assert.equal(event.model, "typesafe/jev-1.14");
   });
 
-  it("blocks a refused command and feeds the block back to the model", async () => {
+  it("blocks a sub-threshold command when there is no one to confirm it", async () => {
     const server = await startGuardServer(
       [
         { body: toolCallReply("bash", { command: "touch guarded-blocked.txt" }) },
@@ -390,7 +398,7 @@ describe("Session bash guard", () => {
     const toolMessage = secondRequest.find((m) => m.role === "tool");
     assert.match(toolMessage?.content ?? "", /blocked/);
     assert.match(toolMessage?.content ?? "", /P\(safe\)=0\.03/);
-    assert.equal(classifierEventOf(events).allow, false);
+    assert.equal(classifierEventOf(events).verdict, "confirm");
   });
 
   it("fails closed when the classifier is unavailable", async () => {
@@ -402,14 +410,107 @@ describe("Session bash guard", () => {
       () => ({ status: 400, body: { error: { message: "model not found" } } }),
     );
     const events: AgentEvent[] = [];
+    let confirmCalls = 0;
     const s = guardedSession(server);
 
-    const result = await s.send("create the file", { onEvent: (event) => events.push(event) });
+    const result = await s.send("create the file", {
+      onEvent: (event) => events.push(event),
+      confirm: async () => {
+        confirmCalls++;
+        return true;
+      },
+    });
 
     assert.equal(result.text, "the guard is down");
+    assert.equal(confirmCalls, 0, "a classifier failure must not ask for confirmation");
     assert.equal(existsSync(path.join(cwd, "guarded-unavailable.txt")), false);
     const event = classifierEventOf(events);
-    assert.equal(event.allow, false);
+    assert.equal(event.verdict, "block");
     assert.match(event.reason, /risk check unavailable/);
+  });
+
+  it("runs a command after the user confirms", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "touch confirmed-approved.txt" }) },
+        { body: textReply("done") },
+      ],
+      () => riskReply(0.4, "risky"),
+    );
+    const confirmRequests: ConfirmRequest[] = [];
+    const events: AgentEvent[] = [];
+    const s = guardedSession(server);
+
+    const result = await s.send("create confirmed-approved.txt", {
+      onEvent: (event) => events.push(event),
+      confirm: async (request) => {
+        confirmRequests.push(request);
+        return true;
+      },
+    });
+
+    assert.equal(result.text, "done");
+    assert.equal(confirmRequests.length, 1);
+    assert.equal(confirmRequests[0]?.command, "touch confirmed-approved.txt");
+    assert.equal(confirmRequests[0]?.decision.verdict, "confirm");
+    assert.equal(confirmRequests[0]?.decision.probabilities?.safe, 0.4);
+    assert.equal(existsSync(path.join(cwd, "confirmed-approved.txt")), true);
+    const toolEnd = events.find(
+      (e): e is Extract<AgentEvent, { type: "tool_end" }> => e.type === "tool_end",
+    );
+    assert.equal(toolEnd?.ok, true);
+    assert.equal(classifierEventOf(events).verdict, "confirm");
+  });
+
+  it("feeds a declined confirmation back to the model as a tool error", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "touch confirmed-declined.txt" }) },
+        { body: textReply("ok, I won't create it") },
+      ],
+      () => riskReply(0.03, "destructive"),
+    );
+    const confirmRequests: ConfirmRequest[] = [];
+    const events: AgentEvent[] = [];
+    const s = guardedSession(server);
+
+    const result = await s.send("create the file", {
+      onEvent: (event) => events.push(event),
+      confirm: async (request) => {
+        confirmRequests.push(request);
+        return false;
+      },
+    });
+
+    assert.equal(result.text, "ok, I won't create it");
+    assert.equal(confirmRequests.length, 1);
+    assert.equal(existsSync(path.join(cwd, "confirmed-declined.txt")), false);
+    assert.deepEqual(roles(s.turns), ["user", "assistant", "tool", "assistant"]);
+    const toolMessage = (server.chatRequests[1] ?? []).find((m) => m.role === "tool");
+    assert.match(toolMessage?.content ?? "", /user declined/);
+    assert.match(toolMessage?.content ?? "", /P\(safe\)=0\.03/);
+    assert.equal(classifierEventOf(events).verdict, "confirm");
+  });
+
+  it("treats a confirm callback error as declined", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "touch confirmed-error.txt" }) },
+        { body: textReply("declined") },
+      ],
+      () => riskReply(0.4, "risky"),
+    );
+    const s = guardedSession(server);
+
+    const result = await s.send("create the file", {
+      confirm: async () => {
+        throw new Error("terminal closed");
+      },
+    });
+
+    assert.equal(result.text, "declined");
+    assert.equal(existsSync(path.join(cwd, "confirmed-error.txt")), false);
+    const toolMessage = s.turns.find((m) => m.role === "tool");
+    assert.match(toolMessage?.content ?? "", /user declined/);
   });
 });

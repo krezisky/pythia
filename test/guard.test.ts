@@ -75,18 +75,22 @@ describe("bash risk guard", () => {
     const server = await startServer((res) => sendJson(res, 200, riskReply(ALLOW_SAFE)));
     const decision = await guardCommand("ls", options(server));
 
-    assert.deepEqual(decision, { allow: true, reason: `P(safe)=${ALLOW_SAFE.toFixed(2)}` });
+    assert.equal(decision.verdict, "allow");
+    assert.match(decision.reason, /P\(safe\)=0\.95/);
+    assert.match(decision.reason, /top=safe/);
+    assert.equal(decision.probabilities?.safe, ALLOW_SAFE);
     const [request] = server.requests;
     assert.deepEqual(request?.state, { command: "ls" });
   });
 
-  it("blocks a command whose safe probability is below the threshold", async () => {
+  it("asks for confirmation when P(safe) is below the threshold", async () => {
     const server = await startServer((res) => sendJson(res, 200, riskReply(0.4, "risky")));
     const decision = await guardCommand("rm -rf /", options(server));
 
-    assert.equal(decision.allow, false);
+    assert.equal(decision.verdict, "confirm");
     assert.match(decision.reason, /P\(safe\)=0\.40/);
     assert.match(decision.reason, /top=risky/);
+    assert.equal(decision.probabilities?.risky, 0.3);
   });
 
   it("fails closed when the classifier cannot answer", async () => {
@@ -95,7 +99,7 @@ describe("bash risk guard", () => {
     );
 
     const decision = await guardCommand("ls", options(server));
-    assert.equal(decision.allow, false);
+    assert.equal(decision.verdict, "block");
     assert.match(decision.reason, /risk check unavailable/);
     assert.match(decision.reason, /HTTP 400/);
   });
@@ -104,7 +108,7 @@ describe("bash risk guard", () => {
     const server = await startServer((res) => sendJson(res, 200, { answers: {} }));
     const decision = await guardCommand("ls", options(server));
 
-    assert.equal(decision.allow, false);
+    assert.equal(decision.verdict, "block");
     assert.match(decision.reason, /risk check unavailable/);
     assert.match(decision.reason, /no answer for "risk"/);
   });
