@@ -1,3 +1,5 @@
+import type { ClassifierOptions } from "./classifier";
+import { guardCommand } from "./guard";
 import { chat, type ChatMessage } from "./llm";
 import { executeTool, toolDefinitions } from "./tools";
 
@@ -7,6 +9,8 @@ export interface SessionOptions {
   baseUrl: string;
   apiKey: string;
   maxSteps?: number;
+  /** When set, every bash call is checked by this decision model before it runs. */
+  classifier?: ClassifierOptions;
 }
 
 export type AgentEvent =
@@ -14,7 +18,8 @@ export type AgentEvent =
   | { type: "text_delta"; delta: string }
   | { type: "text_end"; text: string }
   | { type: "tool_start"; id: string; name: string; args: string }
-  | { type: "tool_end"; id: string; name: string; ok: boolean; output: string };
+  | { type: "tool_end"; id: string; name: string; ok: boolean; output: string }
+  | { type: "classifier"; purpose: string; model: string; allow: boolean; reason: string; ms: number };
 
 export interface SendOptions {
   onEvent?: (event: AgentEvent) => void;
@@ -110,6 +115,29 @@ export class Session {
           args: call.function.arguments,
         });
 
+        // A blocked bash call is fed back as a tool error so the model can recover.
+        if (call.function.name === "bash" && this.#options.classifier) {
+          const command = extractBashCommand(call.function.arguments);
+          if (command !== undefined) {
+            const startedAt = Date.now();
+            const decision = await guardCommand(command, this.#options.classifier);
+            emit({
+              type: "classifier",
+              purpose: "bash-risk",
+              model: this.#options.classifier.model,
+              allow: decision.allow,
+              reason: decision.reason,
+              ms: Date.now() - startedAt,
+            });
+            if (!decision.allow) {
+              const output = `Error: bash command blocked (${decision.reason}). The command was not run.`;
+              emit({ type: "tool_end", id: call.id, name: "bash", ok: false, output });
+              messages.push({ role: "tool", tool_call_id: call.id, content: output });
+              continue;
+            }
+          }
+        }
+
         const outcome = await executeTool(call.function.name, call.function.arguments, {
           cwd: this.#options.cwd,
         });
@@ -134,6 +162,20 @@ export class Session {
   }
 }
 
+/** The bash command from a tool call's arguments, or undefined if the args are malformed. */
+function extractBashCommand(rawArgs: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawArgs);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const command = (parsed as Record<string, unknown>).command;
+      if (typeof command === "string" && command.length > 0) return command;
+    }
+  } catch {
+    // executeTool reports invalid JSON to the model; there is no command to check.
+  }
+  return undefined;
+}
+
 function systemPrompt(cwd: string): string {
   return [
     `You are a coding agent working in the directory: ${cwd}`,
@@ -149,6 +191,7 @@ function systemPrompt(cwd: string): string {
     "- File paths are relative to the working directory.",
     "- Prefer small, focused changes over rewriting whole files.",
     "- After a tool call, use its output to decide the next step.",
+    "- If a tool call is refused by a safety check, do not retry it unchanged; explain the refusal or choose a safer approach.",
     "- When the task is complete, reply with a brief summary and do not call any tools.",
   ].join("\n");
 }

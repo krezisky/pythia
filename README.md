@@ -21,7 +21,7 @@ echo "summarize this repo" | npm start
 npm start --
 ```
 
-Options: `--model`, `--base-url`, `--max-steps`, `--cwd`, `--session`, `--help`.
+Options: `--model`, `--base-url`, `--max-steps`, `--cwd`, `--session`, `--classifier-model`, `--help`.
 Defaults: model `openai/gpt-4o-mini`, base URL `https://openrouter.ai/api/v1`.
 
 ## Interactive mode
@@ -54,6 +54,41 @@ next run with the same file:
 - A missing or empty file starts a new session. `--session` works in both one-shot
   and interactive modes.
 
+## Bash risk guard (decision model)
+
+When `--classifier-model <id>` (or `AGENT_CLASSIFIER_MODEL`) is set, every `bash`
+call is judged by a decision model (TypeSafe's Jev, or another model speaking the
+System One protocol) before it runs:
+
+```sh
+# OpenRouter serves Jev on the same base URL and key as the chat model
+export AGENT_CLASSIFIER_MODEL=typesafe/jev-1.14
+npm start -- "delete the build artifacts and rerun the tests"
+
+# or TypeSafe directly
+AGENT_CLASSIFIER_MODEL=jev-latest \
+AGENT_CLASSIFIER_BASE_URL=https://api.typesafe.ai/v1 \
+AGENT_CLASSIFIER_API_KEY=... \
+npm start -- "..."
+```
+
+The harness asks one fixed `choice` question — `safe` / `risky` / `destructive` —
+and runs the command only when `P(safe) >= ALLOW_SAFE` (0.95, in `src/guard.ts`).
+The threshold is on the probability of the option the code acts on, not on the
+answer's `confidence`. The question, its criteria, and the threshold live in code;
+the main model does not write the question or call the classifier itself.
+
+- A blocked command is not executed; the block is returned to the model as a tool
+  error so the turn continues and the model can choose another approach.
+- If the classifier is unavailable or returns an invalid answer, the guard fails
+  closed: the command is blocked.
+- Decisions are logged to stderr as `⚖ bash-risk [allow|block] P(safe)=… (ms)`.
+- The client speaks `POST <baseUrl>/systemone`. Public question types are
+  `choice`, `score`, and `bool`; `bool` is sent to the wire as `noul`.
+- Classifier calls do not enter the transcript; refusals are stored as normal
+  tool messages.
+- Off by default: behavior is unchanged without `AGENT_CLASSIFIER_MODEL`.
+
 ## Tests
 
 ```sh
@@ -68,6 +103,9 @@ Environment variables:
 | `AGENT_API_KEY` / `OPENROUTER_API_KEY` | API key (required) |
 | `AGENT_MODEL` (falls back to `PI_MODEL`) | Model id |
 | `AGENT_BASE_URL` (falls back to `OPENROUTER_BASE_URL`) | API base URL |
+| `AGENT_CLASSIFIER_MODEL` | Enables the bash risk guard with this decision model id |
+| `AGENT_CLASSIFIER_BASE_URL` | Classifier API base URL (default: chat base URL) |
+| `AGENT_CLASSIFIER_API_KEY` | Classifier API key (default: chat API key) |
 
 Assistant text streams to stdout as it arrives; progress (steps, tool calls, tool output)
 is printed to stderr. Requests set `stream: true` and parse SSE; a plain JSON response from a
@@ -76,13 +114,17 @@ non-streaming proxy is also accepted.
 ## Layout
 
 - `src/index.ts` — CLI argument parsing, one-shot run, interactive chat loop, and logging
-- `src/agent.ts` — `Session`: owns the transcript (system prompt + completed turns) and runs a turn (chat → run tool calls → repeat until a text answer)
+- `src/agent.ts` — `Session`: owns the transcript (system prompt + completed turns) and runs a turn (chat → guard bash → run tool calls → repeat until a text answer)
 - `src/session-file.ts` — JSONL session file format, validation, and incremental append
 - `src/llm.ts` — streaming OpenAI-compatible chat-completions client (SSE parsing, tool-call delta assembly, retries)
+- `src/classifier.ts` — System One decision-model client (`choice`/`score`/`bool` questions, strict parsing, retries)
+- `src/guard.ts` — bash risk guard: fixed question, `ALLOW_SAFE` threshold, fail-closed policy
 - `src/tools.ts` — `read`, `write`, `edit`, `bash` implementations and JSON schemas
 - `test/tools.test.ts` — tool tests (run with `npm test`)
 - `test/llm.test.ts` — streaming client tests against a local HTTP server
-- `test/agent.test.ts` — `Session` transcript, independence, and per-turn rollback tests
+- `test/classifier.test.ts` — decision-model client tests (wire mapping, parsing, retries)
+- `test/guard.test.ts` — bash risk guard threshold and fail-closed tests
+- `test/agent.test.ts` — `Session` transcript, independence, rollback, and bash guard tests
 - `test/session-file.test.ts` — JSONL session format, validation, and recovery tests
 
 File tools are restricted to the working directory. `bash` runs via `bash -lc` with a

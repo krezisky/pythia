@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { Session, type AgentEvent } from "./agent";
+import type { ClassifierOptions } from "./classifier";
 import { SessionFile } from "./session-file";
 
 const DEFAULT_MODEL = "openai/gpt-4o-mini";
@@ -16,6 +17,7 @@ interface CliOptions {
   model: string;
   baseUrl: string;
   maxSteps: number;
+  classifierModel: string;
   help: boolean;
 }
 
@@ -28,6 +30,7 @@ function parseArgs(argv: string[]): CliOptions {
     model: process.env.AGENT_MODEL || process.env.PI_MODEL || DEFAULT_MODEL,
     baseUrl: process.env.AGENT_BASE_URL || process.env.OPENROUTER_BASE_URL || DEFAULT_BASE_URL,
     maxSteps: DEFAULT_MAX_STEPS,
+    classifierModel: process.env.AGENT_CLASSIFIER_MODEL || "",
     help: false,
   };
   const positional: string[] = [];
@@ -67,6 +70,9 @@ function parseArgs(argv: string[]): CliOptions {
         options.maxSteps = value;
         break;
       }
+      case "--classifier-model":
+        options.classifierModel = next();
+        break;
       case "--":
         positional.push(...argv.slice(i + 1));
         i = argv.length;
@@ -101,10 +107,14 @@ function usage(): string {
     "  -m, --model <id>       Model id (env: AGENT_MODEL, PI_MODEL)",
     "      --base-url <url>   OpenAI-compatible API base URL (env: AGENT_BASE_URL, OPENROUTER_BASE_URL)",
     "      --max-steps <n>    Maximum agent loop iterations (default: 20)",
+    "      --classifier-model <id>  Decision model for the bash risk guard (env: AGENT_CLASSIFIER_MODEL)",
     "  -h, --help             Show this help",
     "",
     "Environment:",
     "  AGENT_API_KEY / OPENROUTER_API_KEY   API key (required)",
+    "  AGENT_CLASSIFIER_MODEL               Enables the bash risk guard with this decision model",
+    "  AGENT_CLASSIFIER_BASE_URL            Classifier base URL (default: chat base URL)",
+    "  AGENT_CLASSIFIER_API_KEY             Classifier API key (default: chat API key)",
   ].join("\n");
 }
 
@@ -143,6 +153,11 @@ function createEventLogger(): (event: AgentEvent) => void {
         );
         break;
       }
+      case "classifier": {
+        const verdict = event.allow ? "allow" : "block";
+        console.error(dim(`⚖ ${event.purpose} [${verdict}] ${event.reason} (${event.ms}ms)`));
+        break;
+      }
     }
   };
 }
@@ -156,13 +171,18 @@ interface OpenedSession {
   log: SessionFile | null;
 }
 
-async function openSession(options: CliOptions, apiKey: string): Promise<OpenedSession> {
+async function openSession(
+  options: CliOptions,
+  apiKey: string,
+  classifier?: ClassifierOptions,
+): Promise<OpenedSession> {
   const buildOptions = (cwd: string) => ({
     cwd,
     model: options.model,
     baseUrl: options.baseUrl,
     apiKey,
     maxSteps: options.maxSteps,
+    classifier,
   });
 
   if (!options.sessionFile) {
@@ -176,8 +196,12 @@ async function openSession(options: CliOptions, apiKey: string): Promise<OpenedS
   return { session: Session.from(turns, buildOptions(cwd)), log: file };
 }
 
-async function runOnce(options: CliOptions, apiKey: string): Promise<void> {
-  const { session, log } = await openSession(options, apiKey);
+async function runOnce(
+  options: CliOptions,
+  apiKey: string,
+  classifier?: ClassifierOptions,
+): Promise<void> {
+  const { session, log } = await openSession(options, apiKey, classifier);
   const result = await session.send(options.prompt, { onEvent: createEventLogger() });
   await log?.save(session.turns);
   if (!result.text) {
@@ -185,7 +209,11 @@ async function runOnce(options: CliOptions, apiKey: string): Promise<void> {
   }
 }
 
-async function runChat(options: CliOptions, apiKey: string): Promise<void> {
+async function runChat(
+  options: CliOptions,
+  apiKey: string,
+  classifier?: ClassifierOptions,
+): Promise<void> {
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stderr,
@@ -194,7 +222,7 @@ async function runChat(options: CliOptions, apiKey: string): Promise<void> {
   rl.setPrompt(dim("› "));
   rl.on("SIGINT", () => rl.close());
 
-  const { session, log } = await openSession(options, apiKey);
+  const { session, log } = await openSession(options, apiKey, classifier);
 
   console.error(dim("Chat mode — /exit or Ctrl-D to quit.\n"));
   rl.prompt();
@@ -237,11 +265,19 @@ async function main(): Promise<void> {
     throw new Error("No API key found. Set AGENT_API_KEY or OPENROUTER_API_KEY.");
   }
 
+  const classifier: ClassifierOptions | undefined = options.classifierModel
+    ? {
+        model: options.classifierModel,
+        baseUrl: process.env.AGENT_CLASSIFIER_BASE_URL || options.baseUrl,
+        apiKey: process.env.AGENT_CLASSIFIER_API_KEY || apiKey,
+      }
+    : undefined;
+
   if (interactive) {
-    await runChat(options, apiKey);
+    await runChat(options, apiKey, classifier);
     return;
   }
-  await runOnce(options, apiKey);
+  await runOnce(options, apiKey, classifier);
 }
 
 main().catch((error: unknown) => {

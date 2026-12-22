@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { Session } from "../src/agent";
+import { Session, type AgentEvent } from "../src/agent";
 import type { ChatMessage } from "../src/llm";
 
 let cwd: string;
@@ -258,5 +259,157 @@ describe("Session failure boundaries", () => {
     assert.ok(first.includes("step"), "previous turn's collector must not be reused");
     assert.equal(first.filter((type) => type === "step").length, 1);
     assert.equal(second.filter((type) => type === "step").length, 1);
+  });
+});
+
+interface GuardServer {
+  baseUrl: string;
+  chatRequests: Array<ChatMessage[]>;
+  classifierRequests: Array<Record<string, unknown>>;
+}
+
+/** Serves scripted chat completions on /v1/chat/completions and decisions on /v1/systemone. */
+async function startGuardServer(
+  chatReplies: Reply[],
+  classifierReply: (request: Record<string, unknown>, n: number) => Reply,
+): Promise<GuardServer> {
+  const chatRequests: Array<ChatMessage[]> = [];
+  const classifierRequests: Array<Record<string, unknown>> = [];
+  let chatCount = 0;
+  let classifierCount = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => (raw += chunk));
+    req.on("end", () => {
+      const body = JSON.parse(raw) as Record<string, unknown>;
+      let reply: Reply;
+      if (req.url === "/v1/systemone") {
+        classifierRequests.push(body);
+        classifierCount++;
+        reply = classifierReply(body, classifierCount);
+      } else {
+        chatRequests.push(body.messages as ChatMessage[]);
+        chatCount++;
+        reply = chatReplies[chatCount - 1] ?? { body: textReply("(unscripted)") };
+      }
+      res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply.body));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  );
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, chatRequests, classifierRequests };
+}
+
+const riskReply = (safe: number, choice = "safe"): Reply => {
+  const rest = (1 - safe) / 2;
+  return {
+    body: {
+      answers: {
+        risk: {
+          type: "choice",
+          choice,
+          probabilities: { safe, risky: rest, destructive: rest },
+          confidence: 0.9,
+        },
+      },
+    },
+  };
+};
+
+const classifierEventOf = (events: readonly AgentEvent[]) => {
+  const event = events.find(
+    (e): e is Extract<AgentEvent, { type: "classifier" }> => e.type === "classifier",
+  );
+  assert.ok(event, "expected a classifier event");
+  return event;
+};
+
+describe("Session bash guard", () => {
+  const guardedSession = (server: GuardServer) =>
+    new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      classifier: {
+        baseUrl: server.baseUrl,
+        apiKey: "classifier-key",
+        model: "typesafe/jev-1.14",
+      },
+    });
+
+  it("runs a bash command the classifier allows", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "echo guarded" }) },
+        { body: textReply("ran it") },
+      ],
+      () => riskReply(0.99),
+    );
+    const events: AgentEvent[] = [];
+    const s = guardedSession(server);
+
+    const result = await s.send("run echo guarded", { onEvent: (event) => events.push(event) });
+
+    assert.equal(result.text, "ran it");
+    assert.deepEqual(server.classifierRequests[0]?.state, { command: "echo guarded" });
+    assert.equal(server.classifierRequests[0]?.model, "typesafe/jev-1.14");
+    const toolMessage = s.turns.find((m) => m.role === "tool");
+    assert.match(toolMessage?.content ?? "", /guarded/);
+    const event = classifierEventOf(events);
+    assert.equal(event.allow, true);
+    assert.equal(event.model, "typesafe/jev-1.14");
+  });
+
+  it("blocks a refused command and feeds the block back to the model", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "touch guarded-blocked.txt" }) },
+        { body: textReply("understood, not running it") },
+      ],
+      () => riskReply(0.03, "risky"),
+    );
+    const events: AgentEvent[] = [];
+    const s = guardedSession(server);
+
+    const result = await s.send("create the file", { onEvent: (event) => events.push(event) });
+
+    assert.equal(result.text, "understood, not running it");
+    assert.equal(existsSync(path.join(cwd, "guarded-blocked.txt")), false);
+    assert.deepEqual(roles(s.turns), ["user", "assistant", "tool", "assistant"]);
+    const secondRequest = server.chatRequests[1] ?? [];
+    const toolMessage = secondRequest.find((m) => m.role === "tool");
+    assert.match(toolMessage?.content ?? "", /blocked/);
+    assert.match(toolMessage?.content ?? "", /P\(safe\)=0\.03/);
+    assert.equal(classifierEventOf(events).allow, false);
+  });
+
+  it("fails closed when the classifier is unavailable", async () => {
+    const server = await startGuardServer(
+      [
+        { body: toolCallReply("bash", { command: "touch guarded-unavailable.txt" }) },
+        { body: textReply("the guard is down") },
+      ],
+      () => ({ status: 400, body: { error: { message: "model not found" } } }),
+    );
+    const events: AgentEvent[] = [];
+    const s = guardedSession(server);
+
+    const result = await s.send("create the file", { onEvent: (event) => events.push(event) });
+
+    assert.equal(result.text, "the guard is down");
+    assert.equal(existsSync(path.join(cwd, "guarded-unavailable.txt")), false);
+    const event = classifierEventOf(events);
+    assert.equal(event.allow, false);
+    assert.match(event.reason, /risk check unavailable/);
   });
 });
