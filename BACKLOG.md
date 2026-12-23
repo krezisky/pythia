@@ -5,9 +5,6 @@ interactive mode, JSONL sessions, Jev bash guard). Roughly ordered by leverage.
 
 ## Highest leverage
 
-- **Read-only search tools** — no `glob`/`grep`/`ls`; `read` refuses directories, so
-  the agent shells out through `bash` (slower, goes through the guard). Native
-  `grep` + `glob` is the biggest capability win.
 - **Context management** — nothing trims old tool output; long sessions will blow
   the context window. Token estimate + auto-compaction + `/compact`.
 - **Undo / checkpoints** — snapshot files (or git stash/worktree) before
@@ -48,10 +45,13 @@ interactive mode, JSONL sessions, Jev bash guard). Roughly ordered by leverage.
 
 ## Suggested first slice
 
-`grep`/`glob` + scrub env secrets + abort-on-Ctrl+C. Small, independent, each
-fixes a concrete paper cut.
+scrub env secrets + abort-on-Ctrl+C. Small, independent, each fixes a concrete paper
+cut.
 
 ## Done
 
+- **Read-only search tools** — native `grep` (ripgrep), `find` (`fd`), and `ls` tools:
+  read-only, confined to `cwd`, output capped with limit notices, missing binaries
+  reported as tool errors.
 - **Repo context in system prompt** — `AGENTS.md`/`CLAUDE.md` loaded into the system
   prompt by `src/agent.ts` (capped at 20,000 chars).

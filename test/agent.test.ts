@@ -180,6 +180,18 @@ describe("Session transcripts", () => {
   });
 });
 
+describe("System prompt", () => {
+  it("lists all seven tools and points at the search tools", () => {
+    const s = new Session({ cwd, model: "test-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" });
+    const prompt = s.messages[0]?.content ?? "";
+    assert.ok(prompt.includes("You have seven tools:"));
+    for (const tool of ["read", "write", "edit", "bash", "grep", "find", "ls"]) {
+      assert.ok(prompt.includes(`- ${tool}:`), `prompt should describe ${tool}`);
+    }
+    assert.ok(prompt.includes("Prefer find, grep, and ls over bash"));
+  });
+});
+
 describe("Project instructions", () => {
   const tempDirs: string[] = [];
   const makeCwd = async () => {

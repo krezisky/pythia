@@ -1,7 +1,16 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ToolDefinition } from "./llm";
+import {
+  capOutputLines,
+  DEFAULT_FIND_LIMIT,
+  DEFAULT_GREP_LIMIT,
+  OUTPUT_LIMIT_NOTICE,
+  searchFind,
+  searchGrep,
+  type SearchOutput,
+} from "./search";
 
 export interface ToolContext {
   cwd: string;
@@ -17,6 +26,7 @@ const MAX_READ_CHARS = 50_000;
 const MAX_BASH_OUTPUT = 30_000;
 const DEFAULT_BASH_TIMEOUT_MS = 30_000;
 const MAX_BASH_TIMEOUT_MS = 120_000;
+const DEFAULT_LS_LIMIT = 500;
 
 export const toolDefinitions: ToolDefinition[] = [
   {
@@ -91,6 +101,98 @@ export const toolDefinitions: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "grep",
+      description:
+        "Search file contents for a pattern using ripgrep. Returns matching lines with file paths and line numbers. Respects .gitignore inside git repositories. Output is capped at 100 matches or 50KB.",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: {
+            type: "string",
+            description: "Search pattern (regex, or a literal string when literal is true).",
+          },
+          path: {
+            type: "string",
+            description: "Directory or file to search, relative to the working directory.",
+          },
+          glob: {
+            type: "string",
+            description:
+              "Filter files by glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', matches file names at any depth.",
+          },
+          ignoreCase: { type: "boolean", description: "Case-insensitive search (default false)." },
+          literal: {
+            type: "boolean",
+            description: "Treat pattern as a literal string instead of a regex (default false).",
+          },
+          context: {
+            type: "integer",
+            description: "Number of lines to show before and after each match (default 0).",
+          },
+          limit: {
+            type: "integer",
+            description: `Maximum number of matches to return (default ${DEFAULT_GREP_LIMIT}).`,
+          },
+        },
+        required: ["pattern"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "find",
+      description:
+        "Search for files by glob pattern using fd. Returns matching paths relative to the working directory. Respects .gitignore. Output is capped at 1000 results or 50KB.",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: {
+            type: "string",
+            description:
+              "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', matches file names at any depth.",
+          },
+          path: {
+            type: "string",
+            description: "Directory to search in, relative to the working directory.",
+          },
+          limit: {
+            type: "integer",
+            description: `Maximum number of results to return (default ${DEFAULT_FIND_LIMIT}).`,
+          },
+        },
+        required: ["pattern"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ls",
+      description:
+        "List directory contents. Entries are sorted alphabetically, with a '/' suffix for directories. Includes dotfiles. Output is capped at 500 entries or 50KB.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Directory to list, relative to the working directory.",
+          },
+          limit: {
+            type: "integer",
+            description: `Maximum number of entries to return (default ${DEFAULT_LS_LIMIT}).`,
+          },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 export async function executeTool(
@@ -119,6 +221,12 @@ export async function executeTool(
         return { content: await runEdit(args, ctx), isError: false };
       case "bash":
         return await runBash(args, ctx);
+      case "grep":
+        return { content: await runGrep(args, ctx), isError: false };
+      case "find":
+        return { content: await runFind(args, ctx), isError: false };
+      case "ls":
+        return { content: await runLs(args, ctx), isError: false };
       default:
         return { content: `Error: unknown tool "${name}"`, isError: true };
     }
@@ -259,6 +367,104 @@ async function runBash(args: Record<string, unknown>, ctx: ToolContext): Promise
   });
 }
 
+async function runGrep(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+  const pattern = requireString(args, "pattern");
+  const target = resolvePath(ctx.cwd, optionalString(args, "path") ?? ".");
+  const display = displayPath(ctx.cwd, target);
+  const info = await statPathOrThrow(target, display);
+
+  const result = await searchGrep({
+    cwd: ctx.cwd,
+    target,
+    targetIsDirectory: info.isDirectory(),
+    pattern,
+    glob: optionalString(args, "glob"),
+    ignoreCase: optionalBoolean(args, "ignoreCase"),
+    literal: optionalBoolean(args, "literal"),
+    context: optionalNonNegativeInt(args, "context") ?? 0,
+    limit: optionalPositiveInt(args, "limit") ?? DEFAULT_GREP_LIMIT,
+  });
+  return formatSearchOutput(result);
+}
+
+async function runFind(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+  const pattern = requireString(args, "pattern");
+  const directory = resolvePath(ctx.cwd, optionalString(args, "path") ?? ".");
+  const display = displayPath(ctx.cwd, directory);
+  const info = await statPathOrThrow(directory, display);
+  if (!info.isDirectory()) {
+    throw new Error(`not a directory: ${display}`);
+  }
+
+  const result = await searchFind({
+    cwd: ctx.cwd,
+    directory,
+    pattern,
+    limit: optionalPositiveInt(args, "limit") ?? DEFAULT_FIND_LIMIT,
+  });
+  return formatSearchOutput(result);
+}
+
+async function runLs(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+  const target = resolvePath(ctx.cwd, optionalString(args, "path") ?? ".");
+  const display = displayPath(ctx.cwd, target);
+  const info = await statPathOrThrow(target, display);
+  if (!info.isDirectory()) {
+    throw new Error(`not a directory: ${display}`);
+  }
+  const limit = optionalPositiveInt(args, "limit") ?? DEFAULT_LS_LIMIT;
+
+  const entries = await readdir(target, { withFileTypes: true });
+  entries.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+
+  const lines: string[] = [];
+  let limitReached = false;
+  for (const entry of entries) {
+    if (lines.length >= limit) {
+      limitReached = true;
+      break;
+    }
+    let isDirectory = entry.isDirectory();
+    if (!isDirectory && entry.isSymbolicLink()) {
+      try {
+        isDirectory = (await stat(path.join(target, entry.name))).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    lines.push(isDirectory ? `${entry.name}/` : entry.name);
+  }
+
+  if (lines.length === 0) {
+    return "(empty directory)";
+  }
+
+  const { content, truncated } = capOutputLines(lines);
+  const notices: string[] = [];
+  if (limitReached) {
+    notices.push(`${limit} entries limit reached. Use limit=${limit * 2} for more`);
+  }
+  if (truncated) notices.push(OUTPUT_LIMIT_NOTICE);
+  return formatSearchOutput({ text: content, notices });
+}
+
+function formatSearchOutput(result: SearchOutput): string {
+  return result.notices.length > 0
+    ? `${result.text}\n\n[${result.notices.join(". ")}]`
+    : result.text;
+}
+
+async function statPathOrThrow(abs: string, display: string) {
+  try {
+    return await stat(abs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`path not found: ${display}`);
+    }
+    throw error;
+  }
+}
+
 async function statOrThrow(abs: string, display: string) {
   try {
     return await stat(abs);
@@ -307,11 +513,41 @@ function requireString(
   return value;
 }
 
+function optionalString(args: Record<string, unknown>, key: string): string | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`"${key}" must be a string`);
+  }
+  if (value.length === 0) {
+    throw new Error(`"${key}" must not be empty`);
+  }
+  return value;
+}
+
+function optionalBoolean(args: Record<string, unknown>, key: string): boolean {
+  const value = args[key];
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") {
+    throw new Error(`"${key}" must be a boolean`);
+  }
+  return value;
+}
+
 function optionalPositiveInt(args: Record<string, unknown>, key: string): number | undefined {
   const value = args[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
     throw new Error(`"${key}" must be a positive integer`);
+  }
+  return value;
+}
+
+function optionalNonNegativeInt(args: Record<string, unknown>, key: string): number | undefined {
+  const value = args[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`"${key}" must be a non-negative integer`);
   }
   return value;
 }

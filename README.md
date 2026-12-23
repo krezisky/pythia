@@ -1,6 +1,7 @@
 # pythia
 
-A tiny coding agent loop in TypeScript with four tools: `read`, `write`, `edit`, `bash`.
+A tiny coding agent loop in TypeScript with seven tools: `read`, `write`, `edit`, `bash`,
+`grep`, `find`, `ls`.
 It talks to any OpenAI-compatible chat-completions API (OpenRouter by default).
 
 ## Setup
@@ -63,6 +64,33 @@ prompt as project instructions (falling back to `CLAUDE.md` when `AGENTS.md` is 
 The file is trimmed and capped at 20,000 characters; missing or empty files are ignored.
 Because the system prompt is rebuilt from the session's `cwd`, edits to the file take
 effect on the next run.
+
+## Search tools
+
+Three read-only tools let the model search without shelling out through `bash`:
+
+- `grep` — search file contents. Requires ripgrep (`rg`) on `PATH`. Parameters:
+  `pattern`, `path?` (directory or file), `glob?` (file filter relative to the search
+  directory), `ignoreCase?`, `literal?`, `context?` (lines before/after a match), and
+  `limit?` (default 100 matches). Output is `path:line: text` for matches and
+  `path-line- text` for context lines. Runs `rg --no-config --json --hidden`; respects
+  `.gitignore` inside git repositories and skips binary files. Matching lines are
+  truncated at 500 chars.
+- `find` — find files by glob. Requires `fd` (or `fdfind`) on `PATH`. Parameters:
+  `pattern`, `path?`, and `limit?` (default 1000 results). Patterns without `/` match
+  file names at any depth (`*.ts`); patterns with `/` are anchored at the search
+  directory (`src/*.ts`). Output paths are relative to the working directory. Respects
+  `.gitignore` in and outside git repositories.
+- `ls` — list a directory. Parameters: `path?` and `limit?` (default 500 entries).
+  Entries are sorted case-insensitively, directories get a `/` suffix, and dotfiles
+  are included. An empty directory returns `(empty directory)`.
+
+All three are confined to the working directory like the other file tools. They are
+read-only, so they do not go through the bash risk guard. Output is capped at 50KB, and
+when a limit or cap is hit the result ends with an actionable notice (for example
+`[100 matches limit reached. Use limit=200 for more, or refine pattern]`). If `rg`/`fd`
+is missing, that tool call returns an error telling the model so; other tools still
+work.
 
 ## Bash risk guard (decision model)
 
@@ -136,8 +164,11 @@ non-streaming proxy is also accepted.
 - `src/classifier.ts` — System One decision-model client (`choice`/`score`/`bool` questions, strict parsing, retries)
 - `src/guard.ts` — bash risk guard: fixed question, `ALLOW_SAFE` threshold, fail-closed policy
 - `src/terminal.ts` — terminal UI: event logger, styling, and readline prompts (`ask`, `confirm`); closes resolve open questions
-- `src/tools.ts` — `read`, `write`, `edit`, `bash` implementations and JSON schemas
+- `src/tools.ts` — `read`, `write`, `edit`, `bash`, `ls` implementations, JSON schemas, and dispatch
+- `src/search.ts` — `grep`/`find` engines: `rg`/`fd` invocation, output parsing, limits
 - `test/tools.test.ts` — tool tests (run with `npm test`)
+- `test/search.test.ts` — `grep`/`find` engine tests against stub `rg`/`fd` binaries
+- `test/stub-bin.ts` — stub executable helper for `grep`/`find` tests
 - `test/llm.test.ts` — streaming client tests against a local HTTP server
 - `test/classifier.test.ts` — decision-model client tests (wire mapping, parsing, retries)
 - `test/guard.test.ts` — bash risk guard threshold and fail-closed tests
@@ -146,4 +177,5 @@ non-streaming proxy is also accepted.
 - `test/session-file.test.ts` — JSONL session format, validation, and recovery tests
 
 File tools are restricted to the working directory. `bash` runs via `bash -lc` with a
-30s default timeout (120s max) and truncated output.
+30s default timeout (120s max) and truncated output. `grep` and `find` need `rg` and
+`fd` on `PATH`; `ls` uses Node's `fs` module.
