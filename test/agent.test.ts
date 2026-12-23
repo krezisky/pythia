@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -177,6 +177,72 @@ describe("Session transcripts", () => {
     assert.deepEqual(roles(b.messages), ["system", "user", "assistant"]);
     assert.ok(!JSON.stringify(b.messages).includes("question for a"));
     assert.equal(roles(server.requests[1] ?? []).join(","), "system,user");
+  });
+});
+
+describe("Project instructions", () => {
+  const tempDirs: string[] = [];
+  const makeCwd = async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pythia-instructions-test-"));
+    tempDirs.push(dir);
+    return dir;
+  };
+  after(async () => {
+    await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  const promptFor = (dir: string) =>
+    new Session({ cwd: dir, model: "test-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" })
+      .messages[0]?.content ?? "";
+
+  it("includes AGENTS.md in the system prompt", async () => {
+    const dir = await makeCwd();
+    await writeFile(path.join(dir, "AGENTS.md"), "Use tabs, not spaces.\nRun npm test.\n", "utf8");
+
+    const prompt = promptFor(dir);
+    assert.ok(prompt.includes("Project instructions (from AGENTS.md):"));
+    assert.ok(prompt.includes("Use tabs, not spaces.\nRun npm test."));
+  });
+
+  it("falls back to CLAUDE.md and prefers AGENTS.md when both exist", async () => {
+    const dir = await makeCwd();
+    await writeFile(path.join(dir, "CLAUDE.md"), "claude guidance", "utf8");
+    assert.ok(promptFor(dir).includes("claude guidance"));
+
+    await writeFile(path.join(dir, "AGENTS.md"), "agents guidance", "utf8");
+    const prompt = promptFor(dir);
+    assert.ok(prompt.includes("agents guidance"));
+    assert.ok(!prompt.includes("claude guidance"));
+  });
+
+  it("ignores missing or empty instruction files", async () => {
+    const dir = await makeCwd();
+    assert.ok(!promptFor(dir).includes("Project instructions"));
+
+    await writeFile(path.join(dir, "AGENTS.md"), "  \n", "utf8");
+    assert.ok(!promptFor(dir).includes("Project instructions"));
+  });
+
+  it("truncates oversized instruction files", async () => {
+    const dir = await makeCwd();
+    await writeFile(path.join(dir, "AGENTS.md"), "x".repeat(25_000), "utf8");
+
+    const prompt = promptFor(dir);
+    assert.ok(prompt.includes("[5000 chars truncated]"));
+  });
+
+  it("rebuilds instructions into restored sessions", async () => {
+    const server = await startServer([{ body: textReply("ok") }]);
+    const dir = await makeCwd();
+    await writeFile(path.join(dir, "AGENTS.md"), "restored guidance", "utf8");
+
+    const s = Session.from([{ role: "user", content: "hi" }, { role: "assistant", content: "hello" }], {
+      cwd: dir,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "k",
+    });
+    assert.ok((s.messages[0]?.content ?? "").includes("restored guidance"));
   });
 });
 

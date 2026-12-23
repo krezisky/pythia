@@ -56,6 +56,14 @@ next run with the same file:
 - A missing or empty file starts a new session. `--session` works in both one-shot
   and interactive modes.
 
+## Project instructions
+
+If the working directory contains `AGENTS.md`, its contents are appended to the system
+prompt as project instructions (falling back to `CLAUDE.md` when `AGENTS.md` is absent).
+The file is trimmed and capped at 20,000 characters; missing or empty files are ignored.
+Because the system prompt is rebuilt from the session's `cwd`, edits to the file take
+effect on the next run.
+
 ## Bash risk guard (decision model)
 
 When `--classifier-model <id>` (or `AGENT_CLASSIFIER_MODEL`) is set, every `bash`

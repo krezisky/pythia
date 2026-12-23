@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { ClassifierOptions } from "./classifier";
 import { guardCommand, type GuardDecision, type GuardVerdict } from "./guard";
 import { chat, type ChatMessage } from "./llm";
@@ -206,8 +208,39 @@ function extractBashCommand(rawArgs: string): string | undefined {
   return undefined;
 }
 
+const PROJECT_INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
+const MAX_PROJECT_INSTRUCTIONS_CHARS = 20_000;
+
+interface ProjectInstructions {
+  file: string;
+  content: string;
+}
+
+/**
+ * Reads the first existing project instruction file in `cwd` (AGENTS.md, then
+ * CLAUDE.md). Missing or unreadable files are ignored, and oversized files are
+ * truncated so they cannot crowd out the conversation.
+ */
+function loadProjectInstructions(cwd: string): ProjectInstructions | undefined {
+  for (const file of PROJECT_INSTRUCTION_FILES) {
+    let content: string;
+    try {
+      content = readFileSync(path.join(cwd, file), "utf8").trim();
+    } catch {
+      continue;
+    }
+    if (content.length === 0) continue;
+    if (content.length > MAX_PROJECT_INSTRUCTIONS_CHARS) {
+      const omitted = content.length - MAX_PROJECT_INSTRUCTIONS_CHARS;
+      content = `${content.slice(0, MAX_PROJECT_INSTRUCTIONS_CHARS)}\n...[${omitted} chars truncated]`;
+    }
+    return { file, content };
+  }
+  return undefined;
+}
+
 function systemPrompt(cwd: string): string {
-  return [
+  const lines = [
     `You are a coding agent working in the directory: ${cwd}`,
     "",
     "You have four tools:",
@@ -223,5 +256,16 @@ function systemPrompt(cwd: string): string {
     "- After a tool call, use its output to decide the next step.",
     "- If a tool call is refused by a safety check, do not retry it unchanged; explain the refusal or choose a safer approach.",
     "- When the task is complete, reply with a brief summary and do not call any tools.",
-  ].join("\n");
+  ];
+
+  const instructions = loadProjectInstructions(cwd);
+  if (instructions) {
+    lines.push(
+      "",
+      `Project instructions (from ${instructions.file}):`,
+      instructions.content,
+    );
+  }
+
+  return lines.join("\n");
 }
