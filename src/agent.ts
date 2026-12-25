@@ -1,8 +1,18 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ClassifierOptions } from "./classifier";
+import {
+  DEFAULT_KEEP_RECENT_TOKENS,
+  DEFAULT_RESERVE_TOKENS,
+  measureContext,
+  planCompaction,
+  SUMMARY_PREFIX,
+  SUMMARY_SYSTEM_PROMPT,
+  summarizerInput,
+} from "./context";
 import { guardCommand, type GuardDecision, type GuardVerdict } from "./guard";
-import { chat, type ChatMessage } from "./llm";
+import { chat, isContextOverflowError, type AssistantMessage, type ChatMessage } from "./llm";
+import { DEFAULT_CONTEXT_WINDOW } from "./model-info";
 import { executeTool, toolDefinitions } from "./tools";
 
 export interface SessionOptions {
@@ -11,6 +21,12 @@ export interface SessionOptions {
   baseUrl: string;
   apiKey: string;
   maxSteps?: number;
+  /** Model context window in tokens (use resolveModelInfo to derive it from the model id). */
+  contextWindow?: number;
+  /** Free context tokens kept below the window before auto-compaction triggers. */
+  reserveTokens?: number;
+  /** Recent tokens kept verbatim when compacting. */
+  keepRecentTokens?: number;
   /** When set, every bash call is checked by this decision model before it runs. */
   classifier?: ClassifierOptions;
 }
@@ -21,6 +37,7 @@ export type AgentEvent =
   | { type: "text_end"; text: string }
   | { type: "tool_start"; id: string; name: string; args: string }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string }
+  | { type: "compaction"; tokensBefore: number; tokensAfter: number; automatic: boolean }
   | { type: "classifier"; purpose: string; model: string; verdict: GuardVerdict; reason: string; ms: number };
 
 export interface ConfirmRequest {
@@ -39,6 +56,15 @@ export interface SendOptions {
 export interface TurnResult {
   text: string;
   steps: number;
+  /** True when auto-compaction replaced the prior transcript during this turn. */
+  compacted: boolean;
+}
+
+export interface CompactionResult {
+  /** The assistant summary message that now holds the earlier conversation. */
+  summary: string;
+  tokensBefore: number;
+  tokensAfter: number;
 }
 
 const DEFAULT_MAX_STEPS = 20;
@@ -54,11 +80,17 @@ const DEFAULT_MAX_STEPS = 20;
 export class Session {
   readonly #options: SessionOptions;
   readonly #maxSteps: number;
+  readonly #contextWindow: number;
+  readonly #reserveTokens: number;
+  readonly #keepRecentTokens: number;
   #messages: ChatMessage[];
 
   constructor(options: SessionOptions) {
     this.#options = options;
     this.#maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+    this.#contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    this.#reserveTokens = options.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+    this.#keepRecentTokens = options.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS;
     this.#messages = [{ role: "system", content: systemPrompt(options.cwd) }];
   }
 
@@ -86,36 +118,127 @@ export class Session {
     return this.#messages.slice(1);
   }
 
+  /**
+   * Summarizes older completed turns into one assistant message, keeping the
+   * most recent turns when they fit within the keep-recent budget. Returns null
+   * when there is nothing to compact. A failed summarization leaves the session
+   * untouched.
+   */
+  async compact({
+    onEvent,
+  }: { onEvent?: (event: AgentEvent) => void } = {}): Promise<CompactionResult | null> {
+    if (this.turns.length === 0) return null;
+    const plan = planCompaction(this.turns, this.#keepRecentTokens);
+    if (!plan) return null;
+    const tokensBefore = this.#measureTokens(this.#messages);
+    const summary = await this.#summarize(plan.toSummarize);
+    const compacted: ChatMessage[] = [this.#messages[0]!, summary, ...plan.kept];
+    this.#messages = compacted;
+    const tokensAfter = this.#measureTokens(compacted);
+    const emit = onEvent ?? (() => {});
+    emit({
+      type: "compaction",
+      tokensBefore,
+      tokensAfter,
+      automatic: false,
+    });
+    return { summary: summary.content ?? "", tokensBefore, tokensAfter };
+  }
+
   async send(prompt: string, { onEvent, confirm }: SendOptions = {}): Promise<TurnResult> {
     const emit = onEvent ?? (() => {});
+    const userMessage: ChatMessage = { role: "user", content: prompt };
     // Built on a copy so a failing turn discards its partial transcript.
-    const messages: ChatMessage[] = [...this.#messages, { role: "user", content: prompt }];
+    let messages: ChatMessage[] = [...this.#messages, userMessage];
+    let currentTurnStart = messages.length - 1;
+    let compacted = false;
+    let recoveryAttempted = false;
+
+    const measure = (target: readonly ChatMessage[]) =>
+      measureContext(target, toolDefinitions).tokens;
+
+    /** Compacts completed turns, leaving the in-flight turn (if any) intact. */
+    const compactCompleted = async (keepRecentTokens: number): Promise<boolean> => {
+      const completed = messages.slice(1, currentTurnStart);
+      if (completed.length === 0) return false;
+      const plan = planCompaction(completed, keepRecentTokens);
+      if (!plan) return false;
+      const tokensBefore = measure(messages);
+      const summary = await this.#summarize(plan.toSummarize);
+      const inFlight = messages.slice(currentTurnStart);
+      messages = [messages[0]!, summary, ...plan.kept, ...inFlight];
+      currentTurnStart = 2 + plan.kept.length;
+      compacted = true;
+      emit({
+        type: "compaction",
+        tokensBefore,
+        tokensAfter: measure(messages),
+        automatic: true,
+      });
+      return true;
+    };
+
+    /** Compacts if the transcript is over budget. */
+    const manageContext = async (keepRecentTokens: number): Promise<void> => {
+      if (measure(messages) > this.#contextWindow - this.#reserveTokens) {
+        await compactCompleted(keepRecentTokens);
+      }
+    };
+
+    await manageContext(this.#keepRecentTokens);
 
     for (let step = 1; step <= this.#maxSteps; step++) {
       emit({ type: "step", step, maxSteps: this.#maxSteps });
 
-      const { message, finishReason } = await chat({
-        baseUrl: this.#options.baseUrl,
-        apiKey: this.#options.apiKey,
-        model: this.#options.model,
-        messages,
-        tools: toolDefinitions,
-        onTextDelta: (delta) => emit({ type: "text_delta", delta }),
-      });
-      messages.push(message);
+      if (step > 1) {
+        await manageContext(this.#keepRecentTokens);
+      }
 
+      let response: { message: AssistantMessage; finishReason: string } | undefined;
+      while (!response) {
+        try {
+          const candidate = await chat({
+            baseUrl: this.#options.baseUrl,
+            apiKey: this.#options.apiKey,
+            model: this.#options.model,
+            messages,
+            tools: toolDefinitions,
+            onTextDelta: (delta) => emit({ type: "text_delta", delta }),
+          });
+          const candidateText = candidate.message.content?.trim() ?? "";
+          const candidateCalls = candidate.message.tool_calls ?? [];
+          if (
+            candidateCalls.length === 0 &&
+            candidateText.length === 0 &&
+            candidate.finishReason === "length"
+          ) {
+            if (!recoveryAttempted) {
+              recoveryAttempted = true;
+              if (await compactCompleted(0)) continue;
+            }
+            throw new Error("The model hit its output limit before producing an answer.");
+          }
+          response = candidate;
+        } catch (error) {
+          if (!recoveryAttempted && isContextOverflowError(error)) {
+            recoveryAttempted = true;
+            if (await compactCompleted(0)) continue;
+          }
+          throw error;
+        }
+      }
+
+      const { message } = response;
       const text = message.content?.trim() ?? "";
+      const toolCalls = message.tool_calls ?? [];
+      messages.push(message);
       if (text.length > 0) {
         emit({ type: "text_end", text });
       }
 
-      const toolCalls = message.tool_calls ?? [];
       if (toolCalls.length === 0) {
-        if (text.length === 0 && finishReason === "length") {
-          throw new Error("The model hit its output limit before producing an answer.");
-        }
         this.#messages = messages;
-        return { text, steps: step };
+        return { text, steps: step, compacted };
       }
 
       for (const call of toolCalls) {
@@ -179,6 +302,30 @@ export class Session {
     }
 
     throw new Error(`Reached the maximum of ${this.#maxSteps} steps without a final answer.`);
+  }
+
+  #measureTokens(messages: readonly ChatMessage[]): number {
+    return measureContext(messages, toolDefinitions).tokens;
+  }
+
+  /** Asks the chat model to summarize `messages` into one assistant message. */
+  async #summarize(messages: readonly ChatMessage[]): Promise<AssistantMessage> {
+    const request: ChatMessage[] = [
+      { role: "system", content: SUMMARY_SYSTEM_PROMPT },
+      ...summarizerInput(messages),
+      { role: "user", content: "Write or update the summary of the conversation so far." },
+    ];
+    const { message } = await chat({
+      baseUrl: this.#options.baseUrl,
+      apiKey: this.#options.apiKey,
+      model: this.#options.model,
+      messages: request,
+    });
+    const text = message.content?.trim() ?? "";
+    if (text.length === 0) {
+      throw new Error("Context compaction failed: the model returned an empty summary.");
+    }
+    return { role: "assistant", content: `${SUMMARY_PREFIX}${text}` };
   }
 }
 

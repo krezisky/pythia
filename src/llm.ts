@@ -7,10 +7,17 @@ export interface ToolCall {
   };
 }
 
+export interface Usage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface AssistantMessage {
   role: "assistant";
   content: string | null;
   tool_calls?: ToolCall[];
+  usage?: Usage;
 }
 
 export type ChatMessage =
@@ -32,7 +39,8 @@ export interface ChatOptions {
   apiKey: string;
   model: string;
   messages: ChatMessage[];
-  tools: ToolDefinition[];
+  /** Omitted from the request when absent or empty (e.g. summarization calls). */
+  tools?: ToolDefinition[];
   /** Called with each text delta as it streams in. */
   onTextDelta?: (delta: string) => void;
 }
@@ -50,6 +58,7 @@ interface ToolCallAccumulator {
 
 interface CompletionChunk {
   error?: { message?: string };
+  usage?: unknown;
   choices?: Array<{
     delta?: {
       content?: string | null;
@@ -67,20 +76,60 @@ interface CompletionChunk {
 const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_RETRIES = 2;
 const RETRYABLE_STATUS = new Set([408, 409, 429, 500, 502, 503, 504]);
+const CONTEXT_OVERFLOW_PATTERN =
+  /context[ _-]?(?:length|window)|maximum context|too many tokens|prompt is too long|input is too long|exceeds the (?:model'?s )?context|reduce the length of the (?:messages|prompt)/i;
 
 /** An error reported by the provider itself; retrying the same request won't help. */
 class NonRetryableError extends Error { }
 
+/**
+ * Providers that rejected `stream_options.include_usage`, keyed by base URL.
+ * They are retried once without it and remembered for the rest of the process.
+ */
+const streamUsageRejected = new Set<string>();
+
+/** True when a provider error means the prompt did not fit the model's context window. */
+export function isContextOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return CONTEXT_OVERFLOW_PATTERN.test(message);
+}
+
+function requestBody(opts: ChatOptions, includeStreamUsage: boolean): string {
+  const payload: Record<string, unknown> = {
+    model: opts.model,
+    messages: opts.messages,
+    stream: true,
+  };
+  if (includeStreamUsage) {
+    payload.stream_options = { include_usage: true };
+  }
+  if (opts.tools && opts.tools.length > 0) {
+    payload.tools = opts.tools;
+    payload.tool_choice = "auto";
+  }
+  return JSON.stringify(payload);
+}
+
+/** Parses OpenAI-style usage (snake_case) into the normalized shape. */
+function parseUsage(value: unknown): Usage | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const number = (candidate: unknown): number | undefined =>
+    typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0
+      ? candidate
+      : undefined;
+  const promptTokens = number(raw.prompt_tokens) ?? 0;
+  const completionTokens = number(raw.completion_tokens) ?? 0;
+  const totalTokens = number(raw.total_tokens) ?? promptTokens + completionTokens;
+  if (totalTokens <= 0) return undefined;
+  return { promptTokens, completionTokens, totalTokens };
+}
+
 /** Calls an OpenAI-compatible /chat/completions endpoint with streaming and retries. */
 export async function chat(opts: ChatOptions): Promise<ChatResult> {
   const url = `${opts.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-  const body = JSON.stringify({
-    model: opts.model,
-    messages: opts.messages,
-    tools: opts.tools,
-    tool_choice: "auto",
-    stream: true,
-  });
+  const includeStreamUsage = () => !streamUsageRejected.has(opts.baseUrl);
+  let body = requestBody(opts, includeStreamUsage());
 
   let lastError: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -106,6 +155,18 @@ export async function chat(opts: ChatOptions): Promise<ChatResult> {
 
     if (!response.ok) {
       const text = await response.text().catch(() => "");
+      if (
+        response.status === 400 &&
+        includeStreamUsage() &&
+        /stream_options|include_usage/i.test(text)
+      ) {
+        // Provider does not support streaming usage: retry without it, without
+        // counting the failed request as a retry attempt.
+        streamUsageRejected.add(opts.baseUrl);
+        body = requestBody(opts, false);
+        attempt--;
+        continue;
+      }
       lastError = new Error(
         `LLM request failed with HTTP ${response.status}: ${truncate(text, 2000)}`,
       );
@@ -152,6 +213,7 @@ async function readJsonCompletion(
 ): Promise<ChatResult> {
   const data = (await response.json()) as {
     error?: { message?: string };
+    usage?: unknown;
     choices?: Array<{
       finish_reason?: string;
       message?: { content?: string | null; tool_calls?: ToolCall[] };
@@ -174,7 +236,11 @@ async function readJsonCompletion(
   if (content) onTextDelta(content);
 
   return {
-    message: buildAssistantMessage(content, choice.message.tool_calls ?? []),
+    message: buildAssistantMessage(
+      content,
+      choice.message.tool_calls ?? [],
+      parseUsage(data.usage),
+    ),
     finishReason: choice.finish_reason ?? "unknown",
   };
 }
@@ -182,6 +248,7 @@ async function readJsonCompletion(
 interface StreamState {
   content: string;
   finishReason: string | null;
+  usage?: Usage;
   /** Tool calls still being assembled from stream deltas, keyed by stream index. */
   partialCalls: Map<number, ToolCallAccumulator>;
 }
@@ -246,6 +313,9 @@ function applyChunk(state: StreamState, payload: string): string | null {
     );
   }
 
+  const usage = parseUsage(chunk.usage);
+  if (usage) state.usage = usage;
+
   // We never ask for n > 1, so the first choice is the whole completion.
   const choice = chunk.choices?.[0];
   if (!choice) return null;
@@ -296,6 +366,7 @@ async function readEventStream(
     message: buildAssistantMessage(
       state.content,
       assembleToolCalls(state.partialCalls),
+      state.usage,
     ),
     finishReason: state.finishReason ?? "unknown",
   };
@@ -316,6 +387,7 @@ function assembleToolCalls(
 function buildAssistantMessage(
   content: string | null,
   toolCalls: ToolCall[],
+  usage?: Usage,
 ): AssistantMessage {
   const message: AssistantMessage = {
     role: "assistant",
@@ -323,6 +395,9 @@ function buildAssistantMessage(
   };
   if (toolCalls.length > 0) {
     message.tool_calls = toolCalls;
+  }
+  if (usage) {
+    message.usage = usage;
   }
   return message;
 }

@@ -5,8 +5,6 @@ interactive mode, JSONL sessions, Jev bash guard). Roughly ordered by leverage.
 
 ## Highest leverage
 
-- **Context management** — nothing trims old tool output; long sessions will blow
-  the context window. Token estimate + auto-compaction + `/compact`.
 - **Undo / checkpoints** — snapshot files (or git stash/worktree) before
   `write`/`edit`; expose `/undo`.
 
@@ -27,12 +25,12 @@ interactive mode, JSONL sessions, Jev bash guard). Roughly ordered by leverage.
 
 ## UX
 
-- **Slash commands** — currently only `/exit`, `/quit`. Add `/help`, `/clear`,
-  `/model <id>`, `/compact`, `/undo`, `/cost`.
+- **Slash commands** — currently `/exit`, `/quit`, `/compact`. Add `/help`, `/clear`,
+  `/model <id>`, `/undo`, `/cost`.
 - **`--continue` / session picker** — resume latest session for a cwd without
   remembering the `--session` path.
-- **Token & cost accounting** — `llm.ts` doesn't surface `usage`; show per-turn and
-  session totals.
+- **Token & cost accounting** — usage is parsed onto assistant messages; still need
+  per-turn and session totals and cost display.
 - **Plan/todo tool** — visible checklist for multi-step tasks.
 
 ## Plumbing / housekeeping
@@ -50,6 +48,10 @@ cut.
 
 ## Done
 
+- **Context management** — provider usage parsing plus estimates, model
+  context-window catalog and flags/env, keep-recent auto-compaction,
+  overflow/length recovery, `/compact`, and persisted usage/compaction records in
+  session files.
 - **Read-only search tools** — native `grep` (ripgrep), `find` (`fd`), and `ls` tools:
   read-only, confined to `cwd`, output capped with limit notices, missing binaries
   reported as tool errors.

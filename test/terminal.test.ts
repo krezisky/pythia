@@ -126,6 +126,17 @@ describe("terminal output", () => {
     assert.match(err, /⚖ bash-risk \[confirm\] P\(safe\)=0\.40, top=risky \(12ms\)/);
   });
 
+  it("renders compaction notices to stderr", () => {
+    const { terminal, stderrText } = testTerminal();
+
+    terminal.logEvent({ type: "compaction", tokensBefore: 12000, tokensAfter: 300, automatic: true });
+    terminal.logEvent({ type: "compaction", tokensBefore: 9000, tokensAfter: 250, automatic: false });
+
+    const err = stderrText();
+    assert.match(err, /context auto-compacted: 12000 → 300 tokens/);
+    assert.match(err, /context compacted: 9000 → 250 tokens/);
+  });
+
   it("writes notice and error lines to stderr", () => {
     const { terminal, stderrText } = testTerminal();
 

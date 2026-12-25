@@ -121,6 +121,11 @@ export function createTerminal(options: TerminalOptions = {}): Terminal {
           errorOutput.write(`${dim(shown)}${more}\n`);
           break;
         }
+        case "compaction":
+          errorOutput.write(
+            `${dim(`⟳ context ${event.automatic ? "auto-" : ""}compacted: ${event.tokensBefore} → ${event.tokensAfter} tokens`)}\n`,
+          );
+          break;
         case "classifier":
           errorOutput.write(
             `${dim(`⚖ ${event.purpose} [${event.verdict}] ${event.reason} (${event.ms}ms)`)}\n`,

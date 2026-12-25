@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { Session, type ConfirmRequest } from "./agent";
 import type { ClassifierOptions } from "./classifier";
+import { DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS } from "./context";
+import { resolveModelInfo } from "./model-info";
 import { SessionFile } from "./session-file";
 import { createTerminal, type Terminal } from "./terminal";
 
@@ -17,8 +19,36 @@ interface CliOptions {
   model: string;
   baseUrl: string;
   maxSteps: number;
+  contextWindow: number | null;
+  reserveTokens: number;
+  keepRecentTokens: number;
   classifierModel: string;
   help: boolean;
+}
+
+function positiveInt(name: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+function nonNegativeInt(name: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function envInt(
+  name: string,
+  parse: (name: string, raw: string) => number,
+): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return undefined;
+  return parse(name, raw.trim());
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -30,6 +60,10 @@ function parseArgs(argv: string[]): CliOptions {
     model: process.env.AGENT_MODEL || process.env.PI_MODEL || DEFAULT_MODEL,
     baseUrl: process.env.AGENT_BASE_URL || process.env.OPENROUTER_BASE_URL || DEFAULT_BASE_URL,
     maxSteps: DEFAULT_MAX_STEPS,
+    contextWindow: envInt("AGENT_CONTEXT_WINDOW", positiveInt) ?? null,
+    reserveTokens: envInt("AGENT_RESERVE_TOKENS", nonNegativeInt) ?? DEFAULT_RESERVE_TOKENS,
+    keepRecentTokens:
+      envInt("AGENT_KEEP_RECENT_TOKENS", nonNegativeInt) ?? DEFAULT_KEEP_RECENT_TOKENS,
     classifierModel: process.env.AGENT_CLASSIFIER_MODEL || "",
     help: false,
   };
@@ -70,6 +104,15 @@ function parseArgs(argv: string[]): CliOptions {
         options.maxSteps = value;
         break;
       }
+      case "--context-window":
+        options.contextWindow = positiveInt("--context-window", next());
+        break;
+      case "--reserve-tokens":
+        options.reserveTokens = nonNegativeInt("--reserve-tokens", next());
+        break;
+      case "--keep-recent-tokens":
+        options.keepRecentTokens = nonNegativeInt("--keep-recent-tokens", next());
+        break;
       case "--classifier-model":
         options.classifierModel = next();
         break;
@@ -99,7 +142,8 @@ function usage(): string {
     "",
     "The prompt can also be piped via stdin.",
     "",
-    "In interactive mode each line is a new turn in the same conversation; /exit (or Ctrl-D) quits.",
+    "In interactive mode each line is a new turn in the same conversation; /exit (or Ctrl-D) quits",
+    "and /compact summarizes the transcript to free context space.",
     "",
     "Options:",
     "  -C, --cwd <dir>        Working directory for tools (default: current directory)",
@@ -107,11 +151,17 @@ function usage(): string {
     "  -m, --model <id>       Model id (env: AGENT_MODEL, PI_MODEL)",
     "      --base-url <url>   OpenAI-compatible API base URL (env: AGENT_BASE_URL, OPENROUTER_BASE_URL)",
     "      --max-steps <n>    Maximum agent loop iterations (default: 20)",
+    "      --context-window <n>  Context window override in tokens (env: AGENT_CONTEXT_WINDOW)",
+    "      --reserve-tokens <n>  Free context tokens before auto-compaction (default: 16384)",
+    "      --keep-recent-tokens <n>  Recent tokens kept unsummarized (default: 20000)",
     "      --classifier-model <id>  Decision model for the bash risk guard (env: AGENT_CLASSIFIER_MODEL)",
     "  -h, --help             Show this help",
     "",
     "Environment:",
     "  AGENT_API_KEY / OPENROUTER_API_KEY   API key (required)",
+    "  AGENT_CONTEXT_WINDOW                 Context window override in tokens",
+    "  AGENT_RESERVE_TOKENS                 Free context tokens before auto-compaction",
+    "  AGENT_KEEP_RECENT_TOKENS             Recent tokens kept when compacting",
     "  AGENT_CLASSIFIER_MODEL               Enables the bash risk guard with this decision model",
     "  AGENT_CLASSIFIER_BASE_URL            Classifier base URL (default: chat base URL)",
     "  AGENT_CLASSIFIER_API_KEY             Classifier API key (default: chat API key)",
@@ -138,6 +188,11 @@ async function openSession(
     baseUrl: options.baseUrl,
     apiKey,
     maxSteps: options.maxSteps,
+    contextWindow: resolveModelInfo(options.model, {
+      contextWindow: options.contextWindow ?? undefined,
+    }).contextWindow,
+    reserveTokens: options.reserveTokens,
+    keepRecentTokens: options.keepRecentTokens,
     classifier,
   });
 
@@ -162,7 +217,7 @@ async function runOnce(
   const result = await session.send(options.prompt, {
     onEvent: (event) => terminal.logEvent(event),
   });
-  await log?.save(session.turns);
+  await log?.save(session.turns, { compacted: result.compacted });
   if (!result.text) {
     terminal.notice("(agent finished without a final text answer)");
   }
@@ -179,7 +234,7 @@ async function runChat(
 
   const { session, log } = await openSession(options, apiKey, classifier);
 
-  terminal.notice("Chat mode — /exit or Ctrl-D to quit.\n");
+  terminal.notice("Chat mode — /exit, /compact, or Ctrl-D to quit.\n");
 
   while (true) {
     const line = await terminal.ask(terminal.dim("› "));
@@ -188,13 +243,29 @@ async function runChat(
     const input = line.trim();
     if (input === "/exit" || input === "/quit") break;
 
+    if (input === "/compact") {
+      try {
+        const compacted = await session.compact({
+          onEvent: (event) => terminal.logEvent(event),
+        });
+        if (compacted === null) {
+          terminal.notice("Nothing to compact.");
+        } else {
+          await log?.save(session.turns, { compacted: true });
+        }
+      } catch (error) {
+        terminal.error(errorMessage(error));
+      }
+      continue;
+    }
+
     if (input.length > 0) {
       try {
         const result = await session.send(input, {
           onEvent: (event) => terminal.logEvent(event),
           confirm,
         });
-        await log?.save(session.turns);
+        await log?.save(session.turns, { compacted: result.compacted });
         if (!result.text) terminal.notice("(no final text answer)");
       } catch (error) {
         // A failed turn (API error, max-steps cutoff) is reported and dropped:

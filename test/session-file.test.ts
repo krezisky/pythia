@@ -119,6 +119,63 @@ describe("session file format", () => {
     assert.deepEqual(onlyPartial.turns, []);
   });
 
+  it("applies compaction records by dropping everything before the summary", async () => {
+    const summary = `Summary of the conversation so far:\n\n${turn("1").length} messages`;
+    const content =
+      header() +
+      messages(turn("1")) +
+      line({ type: "compaction", summary }) +
+      messages(turn("2"));
+    const { turns } = await openFixture(content);
+    assert.deepEqual(turns, [{ role: "assistant", content: summary }, ...turn("2")]);
+  });
+
+  it("keeps the compaction summary when a partial turn follows it", async () => {
+    const summary = "earlier work";
+    const content =
+      header() +
+      messages(turn("1")) +
+      line({ type: "compaction", summary }) +
+      messages(turn("2").slice(0, 2));
+    const { turns } = await openFixture(content);
+    assert.deepEqual(turns, [{ role: "assistant", content: summary }]);
+  });
+
+  it("rejects a malformed compaction entry", async () => {
+    await assert.rejects(
+      openFixture(header() + line({ type: "compaction", summary: 42 })),
+      /Invalid compaction entry/,
+    );
+  });
+
+  it("round-trips optional assistant usage", async () => {
+    const messagesWithUsage: ChatMessage[] = [
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: "done",
+        usage: { promptTokens: 11, completionTokens: 4, totalTokens: 15 },
+      },
+    ];
+    const filePath = path.join(dir, `usage-${fixtureId++}.jsonl`);
+    const { file } = await SessionFile.open(filePath, { cwd: "/work" });
+    await file.save(messagesWithUsage);
+    const loaded = await SessionFile.open(filePath, { cwd: "/work" });
+    assert.deepEqual(loaded.turns, messagesWithUsage);
+  });
+
+  it("rejects malformed usage", async () => {
+    const content =
+      header() +
+      line({
+        type: "message",
+        role: "assistant",
+        content: "done",
+        usage: { promptTokens: "lots", completionTokens: 1, totalTokens: 2 },
+      });
+    await assert.rejects(openFixture(content), /Invalid usage/);
+  });
+
   it("rejects a system message recorded in the file", async () => {
     const content = header() + line({ type: "message", role: "system", content: "prompt" });
     await assert.rejects(openFixture(content), /system message/);
@@ -198,6 +255,46 @@ describe("SessionFile", () => {
 
     const loaded = await SessionFile.open(filePath, { cwd: "/work" });
     assert.deepEqual(loaded.turns, [...turn("1"), ...turn("2")]);
+  });
+
+  it("persists a compacted transcript and appends later turns after the summary", async () => {
+    const filePath = path.join(dir, "compacted.jsonl");
+    const { file } = await SessionFile.open(filePath, { cwd: "/work" });
+    await file.save(turn("1"));
+
+    const summary = "Summary of the conversation so far:\n\nq1 was answered";
+    const compacted = [{ role: "assistant", content: summary } as ChatMessage, ...turn("2")];
+    await file.save(compacted, { compacted: true });
+
+    const loaded = await SessionFile.open(filePath, { cwd: "/work" });
+    assert.deepEqual(loaded.turns, compacted);
+
+    const withNext = [...compacted, ...turn("3")];
+    await loaded.file.save(withNext);
+    const reopened = await SessionFile.open(filePath, { cwd: "/work" });
+    assert.deepEqual(reopened.turns, withNext);
+  });
+
+  it("replays kept turns after a compaction record without duplicating them", async () => {
+    const filePath = path.join(dir, "compacted-kept.jsonl");
+    const { file } = await SessionFile.open(filePath, { cwd: "/work" });
+    const t1 = turn("1");
+    const t2 = turn("2");
+    await file.save([...t1, ...t2]);
+
+    const summary = "Summary of the conversation so far:\n\nq1 done";
+    const compacted: ChatMessage[] = [{ role: "assistant", content: summary }, ...t2];
+    await file.save(compacted, { compacted: true });
+
+    const loaded = await SessionFile.open(filePath, { cwd: "/work" });
+    assert.deepEqual(loaded.turns, compacted);
+  });
+
+  it("requires a compacted save to start with an assistant summary", async () => {
+    const filePath = path.join(dir, "bad-compaction.jsonl");
+    const { file } = await SessionFile.open(filePath, { cwd: "/work" });
+    await assert.rejects(file.save(turn("1"), { compacted: true }), /assistant summary/);
+    await assert.rejects(readFile(filePath, "utf8"), { code: "ENOENT" });
   });
 
   it("uses the stored cwd and rejects a conflicting explicit cwd", async () => {

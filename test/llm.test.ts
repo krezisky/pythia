@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, describe, it } from "node:test";
-import { chat, type ChatMessage } from "../src/llm";
+import { chat, isContextOverflowError, type ChatMessage } from "../src/llm";
 
 interface TestServer {
   baseUrl: string;
@@ -114,6 +114,39 @@ describe("chat streaming", () => {
     assert.equal(request?.headers.authorization, "Bearer test-key");
   });
 
+  it("omits tools and tool_choice when no tools are supplied, and sends them when present", async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }));
+    });
+
+    await chat({
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      model: "test-model",
+      messages: userMessage,
+    });
+    const plain = server.requests[0]?.body ?? {};
+    assert.equal("tools" in plain, false);
+    assert.equal("tool_choice" in plain, false);
+
+    await chat({
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      model: "test-model",
+      messages: userMessage,
+      tools: [
+        {
+          type: "function",
+          function: { name: "read", description: "read a file", parameters: {} },
+        },
+      ],
+    });
+    const withTools = server.requests[1]?.body ?? {};
+    assert.ok(Array.isArray(withTools.tools));
+    assert.equal(withTools.tool_choice, "auto");
+  });
+
   it("falls back when the server ignores stream:true and returns JSON", async () => {
     const server = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
@@ -157,6 +190,78 @@ describe("chat streaming", () => {
     assert.equal(result.finishReason, "stop");
   });
 
+  it("parses usage from a streaming response, including a final usage-only chunk", async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      sse(res, '{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}');
+      sse(
+        res,
+        '{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
+      );
+      res.end("data: [DONE]\n\n");
+    });
+
+    const result = await callChat(server);
+    assert.equal(result.message.content, "hi");
+    assert.deepEqual(result.message.usage, {
+      promptTokens: 10,
+      completionTokens: 5,
+      totalTokens: 15,
+    });
+    assert.deepEqual(server.requests[0]?.body.stream_options, { include_usage: true });
+  });
+
+  it("parses usage from a non-streaming JSON response and ignores missing usage", async () => {
+    const server = await startServer((_req, res, _raw, n) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (n === 1) {
+        res.end(
+          JSON.stringify({
+            choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+            usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "hi" } }] }));
+      }
+    });
+
+    const withUsage = await callChat(server);
+    assert.deepEqual(withUsage.message.usage, {
+      promptTokens: 7,
+      completionTokens: 3,
+      totalTokens: 10,
+    });
+    const withoutUsage = await callChat(server);
+    assert.equal(withoutUsage.message.usage, undefined);
+  });
+
+  it("retries once without stream_options when the provider rejects it", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const server = await startServer((_req, res, raw) => {
+      const body = JSON.parse(raw) as Record<string, unknown>;
+      bodies.push(body);
+      if ("stream_options" in body) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Unsupported field: stream_options" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }));
+    });
+
+    const result = await callChat(server);
+    assert.equal(result.message.content, "ok");
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[0]?.stream_options, { include_usage: true });
+    assert.equal("stream_options" in (bodies[1] ?? {}), false);
+
+    // The rejection is remembered for subsequent requests to this base URL.
+    await callChat(server);
+    assert.equal(bodies.length, 3);
+    assert.equal("stream_options" in (bodies[2] ?? {}), false);
+  });
+
   it("fills in a tool call id when the provider omits one", async () => {
     const server = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -176,6 +281,16 @@ describe("chat streaming", () => {
 });
 
 describe("chat errors and retries", () => {
+  it("classifies context overflow errors from providers", () => {
+    assert.equal(
+      isContextOverflowError(
+        new Error("LLM request failed with HTTP 400: maximum context length exceeded"),
+      ),
+      true,
+    );
+    assert.equal(isContextOverflowError(new Error("LLM request failed with HTTP 400: bad request")), false);
+  });
+
   it("does not retry non-retryable HTTP errors", async () => {
     const server = await startServer((_req, res) => {
       res.writeHead(400, { "content-type": "application/json" });

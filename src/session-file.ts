@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { ChatMessage, ToolCall } from "./llm";
+import type { ChatMessage, ToolCall, Usage } from "./llm";
 
 const SESSION_FILE_VERSION = 1;
 
@@ -77,14 +77,34 @@ export class SessionFile {
     return this.#cwd;
   }
 
-  /** Appends turns not yet on disk. Call only after a turn succeeds. */
-  async save(turns: readonly ChatMessage[]): Promise<void> {
-    const added = turns.slice(this.#persistedTurns);
-    if (added.length === 0) return;
+  /**
+   * Appends turns not yet on disk. Call only after a turn succeeds. When
+   * `compacted` is set, `turns` replaced the prior transcript and must start
+   * with the assistant summary message: a compaction record is appended (so
+   * replaying the log drops everything before it), followed by the rest of
+   * `turns`.
+   */
+  async save(
+    turns: readonly ChatMessage[],
+    { compacted = false }: { compacted?: boolean } = {},
+  ): Promise<void> {
+    let records: string;
+    if (compacted) {
+      const summary = turns[0];
+      if (summary?.role !== "assistant" || typeof summary.content !== "string") {
+        throw new Error("A compacted save must start with an assistant summary message");
+      }
+      records =
+        `${JSON.stringify({ type: "compaction", summary: summary.content })}\n` +
+        formatMessageRecords(turns.slice(1));
+    } else {
+      const added = turns.slice(this.#persistedTurns);
+      if (added.length === 0) return;
+      records = formatMessageRecords(added);
+    }
 
     // Format first so an invalid turn (e.g. a system message) is rejected
     // before anything touches the file.
-    const records = formatMessageRecords(added);
     if (!this.#headerWritten) {
       await mkdir(path.dirname(this.#path), { recursive: true });
       await writeFile(this.#path, formatSessionHeader(this.#cwd), "utf8");
@@ -119,7 +139,7 @@ async function readSessionFile(filePath: string): Promise<LoadedSessionFile | nu
 function parseSessionFile(text: string): LoadedSessionFile {
   const lines = text.split("\n");
   let header: SessionHeader | undefined;
-  const messages: ChatMessage[] = [];
+  let messages: ChatMessage[] = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -162,8 +182,11 @@ function parseSessionFile(text: string): LoadedSessionFile {
     }
     if (entry.type === "message") {
       messages.push(parseMessage(entry));
+    } else if (entry.type === "compaction") {
+      // A compaction record supersedes everything before it.
+      messages = [parseCompaction(entry)];
     }
-    // Other entry types (compaction, usage, ...) are ignored for now.
+    // Other entry types (usage, ...) are ignored for now.
   }
 
   if (!header) {
@@ -180,6 +203,13 @@ function parseSessionFile(text: string): LoadedSessionFile {
   const turns = lastComplete === -1 ? [] : messages.slice(0, lastComplete + 1);
 
   return { cwd: header.cwd, turns };
+}
+
+function parseCompaction(value: unknown): ChatMessage {
+  if (!isObject(value) || typeof value.summary !== "string") {
+    throw new Error("Invalid compaction entry in session file");
+  }
+  return { role: "assistant", content: value.summary };
 }
 
 function parseMessage(value: unknown): ChatMessage {
@@ -204,9 +234,13 @@ function parseMessage(value: unknown): ChatMessage {
       throw new Error("Invalid tool calls in session file");
     }
     const toolCalls = value.tool_calls?.map(parseToolCall);
-    return toolCalls === undefined
-      ? { role: "assistant", content }
-      : { role: "assistant", content, tool_calls: toolCalls };
+    const usage = value.usage === undefined ? undefined : parseUsage(value.usage);
+    return {
+      role: "assistant",
+      content,
+      ...(toolCalls === undefined ? {} : { tool_calls: toolCalls }),
+      ...(usage === undefined ? {} : { usage }),
+    };
   }
 
   if (role === "tool") {
@@ -217,6 +251,17 @@ function parseMessage(value: unknown): ChatMessage {
   }
 
   throw new Error("Invalid message role in session file");
+}
+
+function parseUsage(value: unknown): Usage {
+  if (!isObject(value)) throw new Error("Invalid usage in session file");
+  const { promptTokens, completionTokens, totalTokens } = value;
+  const isCount = (candidate: unknown): candidate is number =>
+    typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0;
+  if (!isCount(promptTokens) || !isCount(completionTokens) || !isCount(totalTokens)) {
+    throw new Error("Invalid usage in session file");
+  }
+  return { promptTokens, completionTokens, totalTokens };
 }
 
 function parseToolCall(value: unknown): ToolCall {

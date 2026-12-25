@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Session, type AgentEvent, type ConfirmRequest } from "../src/agent";
+import { SUMMARY_PREFIX, SUMMARY_SYSTEM_PROMPT } from "../src/context";
 import type { ChatMessage } from "../src/llm";
 
 let cwd: string;
@@ -57,6 +58,15 @@ async function startServer(replies: Reply[]): Promise<ScriptedServer> {
 
 const textReply = (content: string) => ({
   choices: [{ finish_reason: "stop", message: { content } }],
+});
+
+const textReplyWithUsage = (content: string, promptTokens: number, completionTokens: number) => ({
+  choices: [{ finish_reason: "stop", message: { content } }],
+  usage: {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  },
 });
 
 const toolCallReply = (name: string, args: Record<string, unknown>) => ({
@@ -410,6 +420,370 @@ const classifierEventOf = (events: readonly AgentEvent[]) => {
   assert.ok(event, "expected a classifier event");
   return event;
 };
+
+describe("Context management", () => {
+  const compactingSession = (
+    server: ScriptedServer,
+    options: { contextWindow?: number; reserveTokens?: number; keepRecentTokens?: number } = {},
+  ) =>
+    new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: options.contextWindow ?? 2000,
+      reserveTokens: options.reserveTokens ?? 1000,
+      keepRecentTokens: options.keepRecentTokens ?? 0,
+    });
+
+  it("auto-compacts before a turn when the transcript exceeds the estimate", async () => {
+    const server = await startServer([
+      { body: textReply("first answer") },
+      { body: textReply("the user asked a question and got first answer") },
+      { body: textReply("second answer") },
+    ]);
+    const s = compactingSession(server);
+    const longPrompt = "x".repeat(5000);
+    await s.send(longPrompt);
+
+    const events: AgentEvent[] = [];
+    const result = await s.send("second question", { onEvent: (event) => events.push(event) });
+
+    assert.equal(result.text, "second answer");
+    assert.equal(result.compacted, true);
+
+    // The summarization request carries the transcript and the fixed summarizing prompt.
+    const summaryRequest = server.requests[1] ?? [];
+    assert.equal(summaryRequest[0]?.role, "system");
+    assert.match(summaryRequest[0]?.content ?? "", /compact.*conversation/i);
+    assert.ok(summaryRequest.some((m) => m.content === longPrompt));
+    assert.match(summaryRequest.at(-1)?.content ?? "", /Write or update the summary/);
+
+    // The next request replaces the old turns with the summary assistant message.
+    const secondTurn = server.requests[2] ?? [];
+    assert.deepEqual(roles(secondTurn), ["system", "assistant", "user"]);
+    const summary = secondTurn[1];
+    assert.ok(summary && summary.role === "assistant");
+    assert.ok((summary.content ?? "").startsWith(SUMMARY_PREFIX));
+    assert.match(summary.content ?? "", /first answer/);
+    assert.equal(secondTurn[2]?.content, "second question");
+
+    assert.deepEqual(roles(s.turns), ["assistant", "user", "assistant"]);
+    const event = events.find(
+      (e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction",
+    );
+    assert.ok(event, "expected a compaction event");
+    assert.equal(event.automatic, true);
+    assert.ok(event.tokensBefore > event.tokensAfter);
+    assert.ok(event.tokensAfter > 0);
+  });
+
+  it("uses provider token usage to decide when to compact", async () => {
+    const server = await startServer([
+      { body: textReplyWithUsage("first answer", 4500, 500) },
+      { body: textReply("short summary") },
+      { body: textReply("second answer") },
+    ]);
+    const s = compactingSession(server, { contextWindow: 3000, reserveTokens: 1000 });
+    await s.send("hi");
+
+    const result = await s.send("next");
+    assert.equal(result.compacted, true);
+    assert.match(s.turns[0]?.content ?? "", /short summary/);
+    const retriedRequest = server.requests[2] ?? [];
+    assert.deepEqual(roles(retriedRequest), ["system", "assistant", "user"]);
+  });
+
+  it("rolls back the turn when auto-compaction fails", async () => {
+    const server = await startServer([
+      { body: textReply("first answer") },
+      { status: 400, body: { error: { message: "summary failed" } } },
+    ]);
+    const s = compactingSession(server);
+    await s.send("x".repeat(5000));
+    const before = structuredClone(s.messages);
+
+    await assert.rejects(s.send("next"), /summary failed/);
+    assert.deepEqual(s.messages, before, "a failed compaction must not touch the transcript");
+  });
+
+  it("sends the transcript unchanged between turns (append-only requests)", async () => {
+    const big = "big file body ".repeat(300);
+    await writeFile(path.join(cwd, "context-big.txt"), big, "utf8");
+    const server = await startServer([
+      { body: toolCallReply("read", { path: "context-big.txt" }) },
+      { body: textReply("read it") },
+      { body: textReply("ok") },
+    ]);
+    const s = session(server);
+
+    await s.send("read the big file");
+    const sameTurnTool = (server.requests[1] ?? []).find((m) => m.role === "tool");
+    assert.ok((sameTurnTool?.content ?? "").includes(big));
+    const fullOutput = sameTurnTool?.content ?? "";
+
+    await s.send("thanks");
+    const laterTool = (server.requests[2] ?? []).find((m) => m.role === "tool");
+    assert.equal(
+      laterTool?.content,
+      fullOutput,
+      "requests keep old tool outputs verbatim for prompt-cache reuse",
+    );
+    assert.equal(s.turns.find((m) => m.role === "tool")?.content, fullOutput);
+  });
+
+  it("compacts the transcript on demand and reports the token change", async () => {
+    const server = await startServer([
+      { body: textReply("first answer") },
+      { body: textReply("short summary") },
+    ]);
+    const s = session(server);
+    await s.send(`first question ${"x".repeat(4000)}`);
+
+    const events: AgentEvent[] = [];
+    const result = await s.compact({ onEvent: (event) => events.push(event) });
+    assert.ok(result);
+    assert.equal(result.summary, `${SUMMARY_PREFIX}short summary`);
+    assert.ok(result.tokensBefore > result.tokensAfter);
+    assert.deepEqual(s.turns, [{ role: "assistant", content: `${SUMMARY_PREFIX}short summary` }]);
+    const event = events.find(
+      (e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction",
+    );
+    assert.equal(event?.automatic, false);
+
+    // The summarization request uses the fixed summary prompt, not the agent system prompt.
+    const summaryRequest = server.requests[1] ?? [];
+    assert.equal(summaryRequest[0]?.content, SUMMARY_SYSTEM_PROMPT);
+    assert.equal(s.messages[0]?.role, "system");
+    assert.ok((s.messages[0]?.content ?? "").includes("You are a coding agent"));
+
+    // A transcript that is only a previous summary has nothing left to compact.
+    assert.equal(await s.compact(), null);
+    assert.equal(server.requests.length, 2);
+  });
+
+  it("returns null from compact() when there is nothing to compact", async () => {
+    const server = await startServer([]);
+    const s = session(server);
+    assert.equal(await s.compact(), null);
+    assert.equal(server.requests.length, 0);
+  });
+
+  it("keeps recent turns on manual compact and cuts at turn boundaries", async () => {
+    const server = await startServer([
+      { body: textReply("one") },
+      { body: textReply("two") },
+      { body: textReply("three") },
+      { body: textReply("merged summary") },
+    ]);
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 100_000,
+      reserveTokens: 0,
+      keepRecentTokens: 800,
+    });
+    const p1 = `p1 ${"a".repeat(2000)}`;
+    const p2 = `p2 ${"b".repeat(2000)}`;
+    const p3 = `p3 ${"c".repeat(2000)}`;
+    await s.send(p1);
+    await s.send(p2);
+    await s.send(p3);
+
+    const result = await s.compact();
+    assert.ok(result);
+    const summaryRequest = server.requests[3] ?? [];
+    assert.ok(summaryRequest.some((m) => m.content === p1));
+    assert.ok(!summaryRequest.some((m) => m.content === p2));
+    assert.ok(!summaryRequest.some((m) => m.content === p3));
+
+    // The two most recent turns are kept intact after the summary.
+    assert.deepEqual(roles(s.turns), [
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    assert.equal(s.turns[1]?.content, p2);
+    assert.equal(s.turns[2]?.content, "two");
+    assert.equal(s.turns[3]?.content, p3);
+    assert.equal(s.turns[4]?.content, "three");
+  });
+
+  it("merges the previous summary on repeated compaction", async () => {
+    const server = await startServer(
+      [
+        "one",
+        "two",
+        "three",
+        "four",
+        "first summary",
+        "five",
+        "six",
+        "second summary",
+      ].map((content) => ({ body: textReply(content) })),
+    );
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 100_000,
+      reserveTokens: 0,
+      keepRecentTokens: 800,
+    });
+    const prompts = [1, 2, 3, 4, 5, 6].map((n) => `p${n} ${"x".repeat(2000)}`);
+    for (const prompt of prompts.slice(0, 4)) await s.send(prompt!);
+
+    const first = await s.compact();
+    assert.equal(first?.summary, `${SUMMARY_PREFIX}first summary`);
+    assert.deepEqual(roles(s.turns), ["assistant", "user", "assistant", "user", "assistant"]);
+    assert.equal(s.turns[1]?.content, prompts[2]);
+    assert.equal(s.turns[3]?.content, prompts[3]);
+
+    await s.send(prompts[4]!);
+    await s.send(prompts[5]!);
+    const second = await s.compact();
+    assert.equal(second?.summary, `${SUMMARY_PREFIX}second summary`);
+
+    const secondSummaryRequest = server.requests[7] ?? [];
+    assert.ok(
+      secondSummaryRequest.some(
+        (m) => typeof m.content === "string" && m.content.includes("first summary"),
+      ),
+      "the previous summary is passed to the summarizer",
+    );
+    assert.ok(secondSummaryRequest.some((m) => m.content === prompts[2]));
+    assert.ok(!secondSummaryRequest.some((m) => m.content === prompts[4]));
+    assert.ok(!secondSummaryRequest.some((m) => m.content === prompts[5]));
+    assert.equal(s.turns[1]?.content, prompts[4]);
+    assert.equal(s.turns[3]?.content, prompts[5]);
+  });
+
+  it("compacts completed turns mid-turn when tool output pushes over the limit", async () => {
+    const big = "line content ".repeat(800);
+    await writeFile(path.join(cwd, "mid-big.txt"), big, "utf8");
+    const server = await startServer([
+      { body: textReply("first answer") },
+      { body: toolCallReply("read", { path: "mid-big.txt" }) },
+      { body: textReply("summary of turn one") },
+      { body: textReply("read done") },
+    ]);
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 2500,
+      reserveTokens: 0,
+      keepRecentTokens: 0,
+    });
+    await s.send(`first ${"x".repeat(2000)}`);
+
+    const result = await s.send("read the big file");
+    assert.equal(result.text, "read done");
+    assert.equal(result.compacted, true);
+
+    const summaryRequest = server.requests[2] ?? [];
+    assert.ok(summaryRequest.some((m) => typeof m.content === "string" && m.content.startsWith("first ")));
+    assert.ok(!summaryRequest.some((m) => m.content === "read the big file"));
+    const secondStep = server.requests[3] ?? [];
+    assert.deepEqual(roles(secondStep), ["system", "assistant", "user", "assistant", "tool"]);
+    assert.deepEqual(roles(s.turns), ["assistant", "user", "assistant", "tool", "assistant"]);
+    assert.equal(s.turns.at(-1)?.content, "read done");
+  });
+
+  it("recovers once from a provider context overflow by compacting and retrying", async () => {
+    const server = await startServer([
+      { body: textReply("first answer") },
+      {
+        status: 400,
+        body: { error: { message: "This model's maximum context length is 128000 tokens" } },
+      },
+      { body: textReply("recovered summary") },
+      { body: textReply("second answer") },
+    ]);
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 100_000,
+      reserveTokens: 0,
+      keepRecentTokens: 0,
+    });
+    await s.send(`first ${"x".repeat(2000)}`);
+
+    const events: AgentEvent[] = [];
+    const result = await s.send("next", { onEvent: (event) => events.push(event) });
+    assert.equal(result.text, "second answer");
+    assert.equal(result.compacted, true);
+    const retried = server.requests[3] ?? [];
+    assert.deepEqual(roles(retried), ["system", "assistant", "user"]);
+    assert.match(retried[1]?.content ?? "", /recovered summary/);
+    assert.ok(
+      events.some(
+        (e): e is Extract<AgentEvent, { type: "compaction" }> =>
+          e.type === "compaction" && e.automatic,
+      ),
+    );
+  });
+
+  it("rolls back when overflow recovery fails a second time", async () => {
+    const overflow = {
+      status: 400,
+      body: { error: { message: "maximum context length exceeded" } },
+    };
+    const server = await startServer([
+      { body: textReply("first answer") },
+      overflow,
+      { body: textReply("recovered summary") },
+      overflow,
+    ]);
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 100_000,
+      reserveTokens: 0,
+      keepRecentTokens: 0,
+    });
+    await s.send(`first ${"x".repeat(2000)}`);
+    const before = structuredClone(s.messages);
+
+    await assert.rejects(s.send("next"), /maximum context length/);
+    assert.deepEqual(s.messages, before);
+    assert.equal(server.requests.length, 4);
+  });
+
+  it("recovers once from an output-limit response by compacting and retrying", async () => {
+    const server = await startServer([
+      { body: textReply("first answer") },
+      { body: { choices: [{ finish_reason: "length", message: { content: null } }] } },
+      { body: textReply("recovered summary") },
+      { body: textReply("second answer") },
+    ]);
+    const s = new Session({
+      cwd,
+      model: "test-model",
+      baseUrl: server.baseUrl,
+      apiKey: "test-key",
+      contextWindow: 100_000,
+      reserveTokens: 0,
+      keepRecentTokens: 0,
+    });
+    await s.send(`first ${"x".repeat(2000)}`);
+
+    const result = await s.send("next");
+    assert.equal(result.text, "second answer");
+    assert.equal(result.compacted, true);
+    assert.equal(server.requests.length, 4);
+  });
+});
 
 describe("Session bash guard", () => {
   const guardedSession = (server: GuardServer) =>
